@@ -47,6 +47,12 @@ jobs:
           fi
 
       - run: pnpm build
+      # `examples/notes-app` is NOT in `pnpm-workspace.yaml` (standalone with its own lockfile + `file:`
+      # deps on the freshly-built packages). `--ignore-workspace` is required — without it pnpm walks up
+      # and reuses the parent workspace install, ignoring the local lockfile/node_modules.
+      - name: Install examples/notes-app deps
+        working-directory: examples/notes-app
+        run: pnpm install --frozen-lockfile --ignore-workspace
       - run: pnpm check:all
 
       # Publish each package: pnpm pack writes a tarball with `workspace:^` rewritten
