@@ -17,13 +17,23 @@ export type ToDtoOptions = {
 };
 
 export interface ToDto {
+  /**
+   * Validate `data` against `schema` and return a typed result. Schema can be any DTO class
+   * or `z.ZodType` (e.g. `z.array(Dto)`, `z.union([...])`). Throws `ZodDtoValidationError`
+   * (or `options.errorClass`) on failure with a formatted `issues: string[]`.
+   */
   <T extends z.ZodType | ZodDtoClass>(schema: T, data: unknown, options?: ToDtoOptions): ToDtoResult<T>;
   /**
    * Returns a `toDto`-shaped function with preset options — useful at layer boundaries
    * (e.g. `const fromDb = toDto.with({ preprocessors: [snakeToCamel], errorClass: DbValidationError })`).
+   * Chained `.with()` composes (preprocessors/observers concatenate, errorClass is last-wins).
    */
   with(options: ToDtoOptions): ToDto;
   with(preprocessor: Preprocessor): ToDto;
+  /**
+   * Async variant — uses `safeParseAsync` so schemas with async refines / async transforms parse cleanly.
+   * Returns `Promise<result>`; same throw contract on failure.
+   */
   async: <T extends z.ZodType | ZodDtoClass>(schema: T, data: unknown, options?: ToDtoOptions) => Promise<ToDtoResult<T>>;
 }
 

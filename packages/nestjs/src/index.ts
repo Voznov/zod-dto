@@ -7,5 +7,6 @@ registerOnCreate((dto) => void Promise.resolve().then(() => applySwaggerDecorato
 export { ZodValidationPipe } from './pipe';
 export type { ZodValidationPipeOptions } from './pipe';
 export { applySwaggerDecorators } from './swagger';
-export { ZodSerialize, ZodResponse, ZodDtoSerializationError } from './zod-serialize';
-export type { ZodResponseOptions } from './zod-serialize';
+export { ZodDtoSerializationError, ZodSerialize } from './zod-serialize';
+export { ZodResponse, ZodResponseInterceptor } from './zod-response';
+export type { ResponseSpec } from './zod-response';

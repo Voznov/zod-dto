@@ -2,7 +2,7 @@ import 'reflect-metadata';
 import { type ToDtoOptions, ZodDto, ZodDtoValidationError } from '@voznov/zod-dto';
 import { describe, expect, it } from 'vitest';
 import { z } from 'zod';
-import { ZodDtoSerializationError, ZodResponse, ZodSerialize } from '../src/zod-serialize';
+import { ZodDtoSerializationError, ZodSerialize } from '../src/zod-serialize';
 
 class UserDto extends ZodDto(z.object({ id: z.uuid(), name: z.string(), pwd: z.string() }), { out: ({ pwd: _p, ...rest }) => rest }) {}
 
@@ -17,23 +17,6 @@ const decorate = <T extends object>(target: T, key: keyof T & string, returnType
   (schema ? ZodSerialize(schema, options) : ZodSerialize(undefined, options))(target, key, desc);
   Object.defineProperty(target, key, desc);
 };
-
-const decorateAsResponse = <T extends object>(
-  target: T,
-  key: keyof T & string,
-  returnType: unknown,
-  schema?: z.ZodType,
-  responseOptions?: { status?: number; description?: string },
-) => {
-  if (returnType !== undefined) Reflect.defineMetadata('design:returntype', returnType, target, key);
-  const desc = Object.getOwnPropertyDescriptor(target, key);
-  if (!desc) throw new Error(`no descriptor for ${key}`);
-  (schema ? ZodResponse(schema, responseOptions) : ZodResponse(undefined, responseOptions))(target, key, desc);
-  Object.defineProperty(target, key, desc);
-};
-
-const API_RESPONSE_KEY = 'swagger/apiResponse';
-const API_EXTRA_MODELS_KEY = 'swagger/apiExtraModels';
 
 describe('ZodSerialize (method decorator)', () => {
   describe('implicit schema (design:returntype)', () => {
@@ -237,139 +220,6 @@ describe('ZodSerialize (method decorator)', () => {
         }
       }
       expect(() => decorate(Repo.prototype, 'foo', undefined, {} as never)).toThrow(/schema argument must be a Zod type or DTO class/);
-    });
-  });
-
-  describe('asResponse() — runtime serialization (still wraps method)', () => {
-    it('parses return value through the schema (DTO class)', () => {
-      class C {
-        findOne(): UserDto {
-          return { id: '00000000-0000-4000-8000-000000000000', name: 'Ada', pwd: 'secret' } as never;
-        }
-      }
-      decorateAsResponse(C.prototype, 'findOne', UserDto);
-      const u = new C().findOne();
-      expect(u).toBeInstanceOf(UserDto);
-      expect(JSON.parse(JSON.stringify(u))).toEqual({ id: '00000000-0000-4000-8000-000000000000', name: 'Ada' });
-    });
-
-    it('throws ZodDtoSerializationError on invalid return', () => {
-      class C {
-        broken(): UserDto {
-          return { id: 'bad', name: 'X', pwd: 'y' } as never;
-        }
-      }
-      decorateAsResponse(C.prototype, 'broken', UserDto);
-      expect(() => new C().broken()).toThrow(ZodDtoSerializationError);
-    });
-  });
-
-  describe('asResponse() — ApiResponse metadata', () => {
-    it('sets metadata at default status 200 with a $ref-bearing schema for a DTO class', () => {
-      class C {
-        findOne(): UserDto {
-          return { id: '00000000-0000-4000-8000-000000000000', name: 'A', pwd: 'b' } as never;
-        }
-      }
-      decorateAsResponse(C.prototype, 'findOne', UserDto);
-      const meta = Reflect.getMetadata(API_RESPONSE_KEY, C.prototype.findOne);
-      expect(meta).toBeDefined();
-      expect(meta).toHaveProperty('200');
-      expect(meta['200']).toMatchObject({ schema: expect.any(Object) });
-    });
-
-    it('overrides status from { status }', () => {
-      class C {
-        create(): UserDto {
-          return { id: '00000000-0000-4000-8000-000000000000', name: 'A', pwd: 'b' } as never;
-        }
-      }
-      decorateAsResponse(C.prototype, 'create', UserDto, undefined, { status: 201 });
-      const meta = Reflect.getMetadata(API_RESPONSE_KEY, C.prototype.create);
-      expect(meta).toHaveProperty('201');
-      expect(meta).not.toHaveProperty('200');
-    });
-
-    it('passes description through', () => {
-      class C {
-        get(): UserDto {
-          return { id: '00000000-0000-4000-8000-000000000000', name: 'A', pwd: 'b' } as never;
-        }
-      }
-      decorateAsResponse(C.prototype, 'get', UserDto, undefined, { description: 'fetched user' });
-      const meta = Reflect.getMetadata(API_RESPONSE_KEY, C.prototype.get);
-      expect(meta['200'].description).toBe('fetched user');
-    });
-  });
-
-  describe('asResponse() — schema variations', () => {
-    it('z.array(DtoClass): array schema + DTO registered via ApiExtraModels', () => {
-      class C {
-        list(): UserDto[] {
-          return [] as never;
-        }
-      }
-      decorateAsResponse(C.prototype, 'list', Array, z.array(UserDto));
-      const meta = Reflect.getMetadata(API_RESPONSE_KEY, C.prototype.list);
-      expect(meta['200'].schema).toMatchObject({ type: 'array' });
-
-      const extras: unknown[] | undefined = Reflect.getMetadata(API_EXTRA_MODELS_KEY, C);
-      expect(extras).toBeDefined();
-      expect(extras).toContain(UserDto);
-    });
-
-    it('z.union of DTOs: registers all branches via ApiExtraModels', () => {
-      class ErrorDto extends ZodDto(z.object({ code: z.string() })) {}
-      class C {
-        either(): UserDto | ErrorDto {
-          return { id: '00000000-0000-4000-8000-000000000000', name: 'A', pwd: 'b' } as never;
-        }
-      }
-      decorateAsResponse(C.prototype, 'either', Object, z.union([UserDto, ErrorDto]));
-      const meta = Reflect.getMetadata(API_RESPONSE_KEY, C.prototype.either);
-      expect(meta).toHaveProperty('200');
-      expect(meta['200'].schema).toBeDefined();
-
-      const extras: unknown[] | undefined = Reflect.getMetadata(API_EXTRA_MODELS_KEY, C);
-      expect(extras).toEqual(expect.arrayContaining([UserDto, ErrorDto]));
-    });
-
-    it('primitive schema (z.string()): inline type, no ApiExtraModels', () => {
-      class C {
-        ping(): string {
-          return 'pong' as never;
-        }
-      }
-      decorateAsResponse(C.prototype, 'ping', String, z.string());
-      const meta = Reflect.getMetadata(API_RESPONSE_KEY, C.prototype.ping);
-      expect(meta['200'].schema).toMatchObject({ type: 'string' });
-
-      const extras: unknown[] | undefined = Reflect.getMetadata(API_EXTRA_MODELS_KEY, C);
-      expect(extras ?? []).toHaveLength(0);
-    });
-  });
-
-  describe('asResponse() — schema resolution', () => {
-    it('resolves schema from design:returntype when arg omitted', () => {
-      class C {
-        findOne(): UserDto {
-          return { id: '00000000-0000-4000-8000-000000000000', name: 'A', pwd: 'b' } as never;
-        }
-      }
-      decorateAsResponse(C.prototype, 'findOne', UserDto);
-      const u = new C().findOne();
-      expect(u).toBeInstanceOf(UserDto);
-      const meta = Reflect.getMetadata(API_RESPONSE_KEY, C.prototype.findOne);
-      expect(meta).toHaveProperty('200');
-    });
-
-    it('throws when no schema and design:returntype is non-Zod', () => {
-      class C {
-        foo() {
-          return 'x' as never;
-        }
-      }
-      expect(() => decorateAsResponse(C.prototype, 'foo', String)).toThrow(/design:returntype "String" is not a Zod schema/);
     });
   });
 });

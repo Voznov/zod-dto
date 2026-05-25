@@ -9,7 +9,8 @@ jobs:
   release:
     runs-on: ubuntu-latest
     permissions:
-      contents: read
+      # `contents: write` is needed to create the GitHub release at the end.
+      contents: write
       # Required for npm provenance (OIDC-signed Sigstore attestation that links
       # the published package to this repo + workflow run).
       id-token: write
@@ -62,3 +63,10 @@ jobs:
         run: |
           pnpm pack
           npm publish --provenance *.tgz
+
+      # Generate a GitHub release page from the tag — body is the tag's commit message
+      # (our `chore: release vX.Y.Z — ...` lines), so no separate changelog needed.
+      - name: Create GitHub release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true

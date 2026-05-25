@@ -53,7 +53,7 @@ export default [
       'import-x/no-cycle': 'error',
       'import-x/no-duplicates': 'error',
       'import-x/newline-after-import': ['error', { count: 1 }],
-      'import-x/no-extraneous-dependencies': ['error', { peerDependencies: true, devDependencies: true, packageDir: ['./', './packages/core', './packages/nestjs'] }],
+      'import-x/no-extraneous-dependencies': ['error', { peerDependencies: true, devDependencies: true, packageDir: ['./', './packages/core', './packages/nestjs', './examples/notes-app'] }],
       'import-x/no-named-as-default-member': 'off',
       'import-x/order': [
         'error',

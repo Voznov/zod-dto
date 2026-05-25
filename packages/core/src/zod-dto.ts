@@ -16,7 +16,15 @@ const perClassZod = new WeakMap<new () => object, object>();
 
 type ZodRunMethod = (payload: { value: unknown; issues: unknown[] }, ctx: unknown) => unknown;
 
-// `ZodDto(dto)` is an idempotent passthrough; the no-options overload exists so chained derivations don't blow up tsc
+/**
+ * Turns a Zod object schema into a DTO class — a constructor that's also a Zod schema, an `instanceof` target,
+ * and a Swagger source. `class MyDto extends ZodDto(z.object({...})) {}` collapses the type and the schema into one name.
+ *
+ * Three call shapes:
+ * - `ZodDto(schema, options?)` — the standard form. `options.in` runs as `z.preprocess` before validation; `options.out` becomes `toJSON` on the instance.
+ * - `ZodDto(existingDto)` — idempotent passthrough; chained derivations (`extends ZodDto(Base.omit({...}))`) don't blow up tsc.
+ * - `ZodDto<Self>()(schema, options?)` — two-step form for subclasses with methods, propagates the subclass type through nested positions (`z.array(Self)`).
+ */
 export function ZodDto<T extends z.ZodRawShape>(objectSchema: ZodDtoClass<z.ZodObject<T>>): ZodDtoClass<z.ZodObject<T>>;
 export function ZodDto<T extends z.ZodRawShape>(objectSchema: z.ZodObject<T>, options?: ZodDtoOptions<T>): ZodDtoClass<z.ZodObject<T>>;
 export function ZodDto<Self>(): <T extends z.ZodRawShape>(objectSchema: z.ZodObject<T>, options?: ZodDtoOptions<T>) => ZodDtoClass<z.ZodObject<T>, Self>;

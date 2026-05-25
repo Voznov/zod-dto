@@ -1,27 +1,23 @@
 import 'reflect-metadata';
-import { ApiExtraModels, ApiResponse } from '@nestjs/swagger';
 import { isZodDtoClass, toDto, type ToDtoOptions, type ZodDtoClass, ZodDtoValidationError } from '@voznov/zod-dto';
 import { z } from 'zod';
-import { applySwaggerDecorators } from './swagger';
 import { redecorateFromReflect } from './utils';
 
-type AsResponseOptions = { status?: number; description?: string };
-export type ZodResponseOptions = ToDtoOptions & AsResponseOptions;
+export type SchemaLike = z.ZodType | ZodDtoClass;
+
+export const isSchemaLike = (value: unknown): value is SchemaLike => value instanceof z.ZodType || isZodDtoClass(value);
 
 // Inlined (not re-exported from core): cross-module import widens this conditional type and disables the strict return-type check below.
-type ToDtoResult<T extends z.ZodType> = T extends new () => infer U ? U : z.infer<T>;
-type Method<T extends z.ZodType> = (...args: never[]) => ToDtoResult<T> | Promise<ToDtoResult<T>>;
+type ToDtoResult<T extends SchemaLike> = T extends new () => infer U ? U : z.infer<T>;
+export type Method<T extends SchemaLike> = (...args: never[]) => ToDtoResult<T> | Promise<ToDtoResult<T>>;
 
 /** Thrown when a `@ZodSerialize`-decorated method returns a value that fails the schema */
 export class ZodDtoSerializationError extends ZodDtoValidationError {}
 
-const resolveSchema = (schema: unknown, target: object, propertyKey: string | symbol, decoratorName: string): z.ZodType => {
-  if (schema !== undefined && !(schema instanceof z.ZodType) && !isZodDtoClass(schema)) {
-    throw new Error(`${decoratorName} on ${target.constructor.name}.${String(propertyKey)}: schema argument must be a Zod type or DTO class (got ${typeof schema}).`);
-  }
-  if (schema) return schema as z.ZodType;
+export const resolveDesignReturnType = (target: object, propertyKey: string | symbol, decoratorName: string): SchemaLike => {
   const rt: unknown = Reflect.getMetadata('design:returntype', target, propertyKey);
-  if (rt instanceof z.ZodType) return rt;
+  if (isSchemaLike(rt)) return rt;
+
   const rtName = rt instanceof Object && 'name' in rt && typeof rt.name === 'string' ? rt.name : 'unknown';
   throw new Error(
     `${decoratorName} on ${target.constructor.name}.${String(propertyKey)}: ` +
@@ -30,66 +26,58 @@ const resolveSchema = (schema: unknown, target: object, propertyKey: string | sy
   );
 };
 
+const resolveSerializeSchema = (schema: unknown, target: object, propertyKey: string | symbol): SchemaLike => {
+  if (schema !== undefined && !isSchemaLike(schema)) {
+    throw new Error(`@ZodSerialize on ${target.constructor.name}.${String(propertyKey)}: schema argument must be a Zod type or DTO class (got ${typeof schema}).`);
+  }
+  if (schema) return schema;
+
+  return resolveDesignReturnType(target, propertyKey, '@ZodSerialize');
+};
+
 const wrapMethod =
-  (schema: z.ZodType | undefined, options: ToDtoOptions | undefined, decoratorName: string): MethodDecorator =>
+  (decoratorName: string, wrapper: (originalMethod: Function) => Function): MethodDecorator =>
   (target, methodName, descriptor: PropertyDescriptor) => {
     const originalMethod = descriptor.value;
     if (typeof originalMethod !== 'function') {
       throw new Error(`${decoratorName}: ${target.constructor.name}.${String(methodName)} is not a method`);
     }
 
-    const resolved = resolveSchema(schema, target, methodName, decoratorName);
-    const serialize = toDto.with({ errorClass: ZodDtoSerializationError, ...options });
-
-    descriptor.value = {
-      [methodName](...args: unknown[]) {
-        const out = originalMethod.apply(this, args);
-        if (out instanceof Promise) {
-          return out.then(async (v) => serialize.async(resolved, v));
-        }
-
-        return serialize(resolved, out);
-      },
-    }[methodName as string];
+    descriptor.value = { [methodName]: wrapper(originalMethod) }[methodName as string];
 
     redecorateFromReflect(originalMethod, descriptor.value);
   };
 
-const wrapApiResponse =
-  (schema: z.ZodType | undefined, options: AsResponseOptions | undefined): MethodDecorator =>
-  (target, propertyKey, descriptor) => {
-    const resolved = resolveSchema(schema, target, propertyKey, '@ZodResponse');
-    const { so, innerSchemas } = applySwaggerDecorators(resolved);
-    // Unwrap singleton oneOf at the spec boundary so codegen doesn't produce `OneOf<[X]>` wrappers.
-    const schemaForApi = Object.keys(so).length === 1 && Array.isArray(so.oneOf) && so.oneOf.length === 1 ? so.oneOf[0] : so;
-    ApiResponse({ status: options?.status ?? 200, description: options?.description, schema: schemaForApi })(target, propertyKey, descriptor);
-    if (innerSchemas.size > 0) {
-      const classTarget = typeof target === 'function' ? target : target.constructor;
-      ApiExtraModels(...innerSchemas)(classTarget);
-    }
-  };
-
-/** Loose: no schema → resolves from `design:returntype` at runtime; no compile-time check on return. */
+/**
+ * Method decorator that parses a method's return value through a Zod schema. On mismatch throws
+ * `ZodDtoSerializationError` (or `options.errorClass`). Promise returns are awaited and parsed
+ * via `safeParseAsync`. Use on services / repositories — for controller routes prefer `@ZodResponse`,
+ * which adds Swagger emission.
+ *
+ * Loose form (`@ZodSerialize()`) resolves the schema from `design:returntype` at runtime; works for
+ * single-DTO returns but not for `Array` / `Promise` / unions (TypeScript erases generics in metadata).
+ */
 export function ZodSerialize(schema?: undefined, options?: ToDtoOptions): MethodDecorator;
 /** Strict: schema given → method return type compile-time-checked against schema output. */
-export function ZodSerialize<Schema extends z.ZodType | ZodDtoClass>(
-  schema: Schema,
+export function ZodSerialize<S extends SchemaLike>(
+  schema: S,
   options?: ToDtoOptions,
-): <T extends Method<Schema>>(target: object, key: string | symbol, descriptor: TypedPropertyDescriptor<T>) => void;
+): <T extends Method<S>>(target: object, key: string | symbol, descriptor: TypedPropertyDescriptor<T>) => void;
 export function ZodSerialize(schema?: z.ZodType, options?: ToDtoOptions): MethodDecorator {
-  return wrapMethod(schema, options, '@ZodSerialize');
-}
+  return (target, methodName, descriptor) => {
+    const resolved = resolveSerializeSchema(schema, target, methodName);
+    const serialize = toDto.with({ errorClass: ZodDtoSerializationError, ...options });
+    wrapMethod(
+      '@ZodSerialize',
+      (originalMethod) =>
+        function (this: unknown, ...args: unknown[]) {
+          const out = originalMethod.apply(this, args);
+          if (out instanceof Promise) {
+            return out.then(async (v) => serialize.async(resolved, v));
+          }
 
-/** Loose: no schema → resolves from `design:returntype` at runtime; no compile-time check. */
-export function ZodResponse(schema?: undefined, options?: ZodResponseOptions): MethodDecorator;
-/** Strict: schema given → method return type compile-time-checked + emits `@ApiResponse` swagger metadata. */
-export function ZodResponse<Schema extends z.ZodType | ZodDtoClass>(
-  schema: Schema,
-  options?: ZodResponseOptions,
-): <T extends Method<Schema>>(target: object, key: string | symbol, descriptor: TypedPropertyDescriptor<T>) => void;
-export function ZodResponse(schema?: z.ZodType, options?: ZodResponseOptions): MethodDecorator {
-  return (target, propertyKey, descriptor) => {
-    wrapMethod(schema, options, '@ZodResponse')(target, propertyKey, descriptor);
-    wrapApiResponse(schema, options)(target, propertyKey, descriptor);
+          return serialize(resolved, out);
+        },
+    )(target, methodName, descriptor);
   };
 }

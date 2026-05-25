@@ -1,6 +1,6 @@
 import { ApiExtraModels, ApiProperty, type ApiPropertyOptions, refs } from '@nestjs/swagger';
-import { type SchemaObject } from '@nestjs/swagger/dist/interfaces/open-api-spec.interface';
-import { type SchemaObjectMetadata } from '@nestjs/swagger/dist/interfaces/schema-object-metadata.interface';
+import type { ReferenceObject, SchemaObject } from '@nestjs/swagger/dist/interfaces/open-api-spec.interface';
+import type { SchemaObjectMetadata } from '@nestjs/swagger/dist/interfaces/schema-object-metadata.interface';
 import { isZodDtoClass, type ZodDtoClass } from '@voznov/zod-dto';
 import { z } from 'zod';
 import { mapValues } from './utils';
@@ -25,6 +25,9 @@ const schemaObjectToApiPropertyOptions = (so: SchemaObject, selfRequired: boolea
   // Cast bridges TS's variant ambiguity (the enumName-bearing union member); shape itself is fine.
   return { ...so, required: selfRequired } as ApiPropertyOptions;
 };
+
+export const unwrapSimpleOneOf = (so: SchemaObject): SchemaObject | ReferenceObject =>
+  Object.keys(so).length === 1 && Array.isArray(so.oneOf) && so.oneOf.length === 1 ? so.oneOf[0] : so;
 
 const leaf = (so: SchemaObject): { so: SchemaObject; selfRequired: boolean; innerSchemas: Set<ZodDtoClass> } => ({
   so,
@@ -85,13 +88,13 @@ const applyDecoratorsImpl = (schema: z.core.$ZodType): { so: SchemaObject; selfR
       return { so: { oneOf: refs(schema) }, selfRequired: true, innerSchemas: new Set([schema]) };
     }
 
-    return { so: { type: 'object', properties: mapValues(properties, (so) => (so.oneOf?.length === 1 ? so.oneOf[0] : so)), required }, selfRequired: true, innerSchemas };
+    return { so: { type: 'object', properties: mapValues(properties, unwrapSimpleOneOf), required }, selfRequired: true, innerSchemas };
   }
 
   if (schema instanceof z.ZodRecord) {
     const { so } = applySwaggerDecorators(schema._zod.def.valueType);
 
-    return leaf({ type: 'object', additionalProperties: so.oneOf?.length === 1 ? so.oneOf[0] : so });
+    return leaf({ type: 'object', additionalProperties: unwrapSimpleOneOf(so) });
   }
 
   // --- Wrappers (unwrap to inner type) ---
@@ -161,14 +164,14 @@ const applyDecoratorsImpl = (schema: z.core.$ZodType): { so: SchemaObject; selfR
       throw new Error('Not required array item is not supported in Swagger. Use nullable instead.');
     }
 
-    return { so: { type: 'array', items: so.oneOf?.length === 1 ? so.oneOf[0] : so }, selfRequired: true, innerSchemas };
+    return { so: { type: 'array', items: unwrapSimpleOneOf(so) }, selfRequired: true, innerSchemas };
   }
 
   if (schema instanceof z.ZodTuple) {
     const itemSchemas = schema._zod.def.items.map((item) => {
       const { so } = applySwaggerDecorators(item);
 
-      return so.oneOf?.length === 1 ? so.oneOf[0] : so;
+      return unwrapSimpleOneOf(so);
     });
 
     // Deduplicate by JSON representation to collapse identical types
@@ -252,8 +255,7 @@ const applyDecoratorsImpl = (schema: z.core.$ZodType): { so: SchemaObject; selfR
 
       innerSchemas_.forEach((innerSchema) => innerSchemas.add(innerSchema));
 
-      // Flatten { oneOf: [single_ref] } → just the ref, so union of DTO refs stays clean.
-      return so.oneOf?.length === 1 ? so.oneOf[0] : so;
+      return unwrapSimpleOneOf(so);
     });
 
     if (schema instanceof z.ZodDiscriminatedUnion) {
@@ -279,13 +281,11 @@ const applyDecoratorsImpl = (schema: z.core.$ZodType): { so: SchemaObject; selfR
   }
 
   if (schema instanceof z.ZodIntersection) {
-    const left = applySwaggerDecorators(schema._zod.def.left as z.ZodType);
-    const right = applySwaggerDecorators(schema._zod.def.right as z.ZodType);
+    const left = applySwaggerDecorators(schema._zod.def.left);
+    const right = applySwaggerDecorators(schema._zod.def.right);
     const innerSchemas = new Set([...left.innerSchemas, ...right.innerSchemas]);
-    const leftSo = left.so.oneOf?.length === 1 ? left.so.oneOf[0] : left.so;
-    const rightSo = right.so.oneOf?.length === 1 ? right.so.oneOf[0] : right.so;
 
-    return { so: { allOf: [leftSo, rightSo] }, selfRequired: true, innerSchemas };
+    return { so: { allOf: [unwrapSimpleOneOf(left.so), unwrapSimpleOneOf(right.so)] }, selfRequired: true, innerSchemas };
   }
 
   // --- Catch-all ---
@@ -295,7 +295,7 @@ const applyDecoratorsImpl = (schema: z.core.$ZodType): { so: SchemaObject; selfR
   }
 
   if (schema instanceof z.ZodUndefined || schema instanceof z.ZodVoid || schema instanceof z.ZodNever) {
-    throw new Error(`applySwaggerDecorators: ${(schema as z.ZodType).def.type} cannot be represented in JSON`);
+    throw new Error(`applySwaggerDecorators: ${schema.def.type} cannot be represented in JSON`);
   }
 
   throw new Error(`applySwaggerDecorators: unsupported Zod type "${(schema as z.ZodType).def.type}"`);
