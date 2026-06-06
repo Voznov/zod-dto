@@ -33,18 +33,39 @@ type Method<T extends SchemaLike> = (...args: never[]) => ToDtoResult<T> | Promi
 
 type RuntimeEntry = { status: number; serialize: (value: unknown) => Promise<unknown> };
 
-type WritableResponse = { status(code: number): WritableResponse; json(body: unknown): unknown };
+type ExpressLikeResponse = { status(code: number): { json(body: unknown): unknown } };
+type FastifyLikeResponse = { code(code: number): { send(body: unknown): unknown } };
+
+/**
+ * Platform-agnostic response write — Express exposes `.status(s).json(b)`, Fastify reply exposes
+ * `.code(s).send(b)`. Feature-detect rather than DI-inject `HttpAdapterHost` so the interceptor stays
+ * usable when constructed manually (the current `@ZodResponse` path does `new ZodResponseInterceptor(...)`).
+ */
+const writePlatformResponse = (res: unknown, status: number, body: unknown): void => {
+  if (typeof (res as { json?: unknown }).json === 'function' && typeof (res as ExpressLikeResponse).status === 'function') {
+    (res as ExpressLikeResponse).status(status).json(body);
+  } else if (typeof (res as { send?: unknown }).send === 'function' && typeof (res as FastifyLikeResponse).code === 'function') {
+    (res as FastifyLikeResponse).code(status).send(body);
+  } else {
+    throw new Error('@ZodResponse: unsupported HTTP platform — response object has neither Express (.status/.json) nor Fastify (.code/.send) chain.');
+  }
+};
 
 /**
  * Per-method auto-registered interceptor. Owns the whole `@ZodResponse` transformation:
  * - on a successful method return — tries each return-entry's `serialize(value)`; the first one that resolves
- *   wins, then `res.status(entry.status).json(parsed)` writes the response directly and the interceptor
- *   emits `EMPTY`. We sidestep NestJS's `applicationRef.reply()` (which would otherwise call `res.status(verbDefault)`
- *   *after* our setting and clobber it) — once headers are sent in `res.json`, Nest's later `res.status` is a no-op.
+ *   wins, then writes the response directly via the platform's native chain (Express `res.status(s).json(b)`
+ *   or Fastify `reply.code(s).send(b)`, picked by feature-detect), then emits `EMPTY` so NestJS's default
+ *   `applicationRef.reply()` doesn't run a second `res.status(verbDefault)` over the dispatched status.
  * - on an `HttpException` whose status matches a declared throws-entry — validates the exception body via
  *   that entry's `serialize`. Shape drift surfaces as `ZodDtoSerializationError`; on success, the original
  *   exception re-throws so the standard exception filter chain runs (we deliberately don't write throws-side
  *   directly — filters own error-body shape).
+ *
+ * Composition note: emitting `EMPTY` after the write means upstream interceptors that *transform* the body
+ * (envelope, msgpack, ...) are bypassed by design — `@ZodResponse` is a terminal response contract that
+ * defends what it declared in Swagger. Observation interceptors that hook on completion (`finalize`,
+ * `tap({ complete })`) still fire normally — `EMPTY` completes cleanly through the pipe.
  *
  * Entries arrive pre-bound to their Zod schema and `ToDtoOptions` — the interceptor is schema-agnostic and
  * only juggles statuses and `(unknown) => Promise<unknown>` serializers.
@@ -66,7 +87,7 @@ export class ZodResponseInterceptor implements NestInterceptor {
   private writeReturn(ctx: ExecutionContext, value: unknown): Observable<never> {
     return from(this.parseReturn(value)).pipe(
       mergeMap(({ status, body }) => {
-        ctx.switchToHttp().getResponse<WritableResponse>().status(status).json(body);
+        writePlatformResponse(ctx.switchToHttp().getResponse<unknown>(), status, body);
 
         return EMPTY;
       }),

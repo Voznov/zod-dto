@@ -99,20 +99,33 @@ export function ZodDto<T extends z.ZodRawShape>(
   // Override Zod wrapper methods so they reference `result` (the DTO class) directly.
   // Without this, TestDto.optional() wraps effectiveSchema (the raw ZodObject), not TestDto,
   // so isZodDtoClass() misses the nested DTO during swagger generation.
-  result.optional = function () {
+  //
+  // Casts: `ZodDtoClass<S>` is `Omit<$ZodNarrow<S, Self>, ZodDtoMethods> & ZodDtoMethods & new() => infer<S>`,
+  // and zod 4.4+ tightened `$ZodNarrow` / `$InferObjectInput` structurally so tsc can't prove
+  // `ZodOptional<ZodDtoClass<S>>` ↔ `ZodOptional<$ZodNarrow<S, Self>>` even though they're runtime-identical.
+  // The cast-to-slot-type is the type-safe form of `as any` — we satisfy the declared property contract.
+  result.optional = function (this: typeof result) {
     return z.optional(this);
-  };
-  result.nullable = function () {
+  } as typeof result.optional;
+  result.nullable = function (this: typeof result) {
     return z.nullable(this);
-  };
-  result.array = function () {
+  } as typeof result.nullable;
+  result.array = function (this: typeof result) {
     return z.array(this);
-  };
+  } as typeof result.array;
 
   // Delegate to raw objectSchema (bypass the `in`-wrapped ZodPipe) and re-wrap as a DTO.
   // Options don't forward: a narrowed/extended shape would invalidate `out`'s typed argument.
+  // The `@ts-expect-error` is a deliberate local escape hatch: zod 4.4 tightened structural
+  // shape inference inside `ZodObject.extend/omit/pick` such that our `ZodDtoMethods` interface's
+  // `$ZodLooseShape` / `Mask<keyof S['shape']>` parameters and the new `ZodObject.*` overload
+  // demands "may not sufficiently overlap" per tsc, even though the runtime semantics are
+  // identical. If zod ever relaxes this back, the expect-error will fail and ping us to drop it.
+  // @ts-expect-error — zod 4.4 ZodObject.extend overload tightening; runtime is correct.
   result.extend = (augmentation) => ZodDto(objectSchema.extend(augmentation));
+  // @ts-expect-error — zod 4.4 ZodObject.omit overload tightening; runtime is correct.
   result.omit = (mask) => ZodDto(objectSchema.omit(mask));
+  // @ts-expect-error — zod 4.4 ZodObject.pick overload tightening; runtime is correct.
   result.pick = (mask) => ZodDto(objectSchema.pick(mask));
 
   // Wrap the class in a Proxy so any Zod method defined on the schema's *prototype*

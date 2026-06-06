@@ -2,7 +2,7 @@ import 'reflect-metadata';
 import { type CallHandler, type ExecutionContext, HttpException, type NestInterceptor } from '@nestjs/common';
 import { type ApiOperationOptions } from '@nestjs/swagger';
 import { ZodDto, ZodDtoValidationError } from '@voznov/zod-dto';
-import { defer, firstValueFrom, from, of, throwError } from 'rxjs';
+import { defer, firstValueFrom, from, lastValueFrom, of, throwError } from 'rxjs';
 import { describe, expect, it, vi } from 'vitest';
 import { z } from 'zod';
 import { type ResponseSpec, ZodResponse, ZodResponseInterceptor } from '../src/zod-response';
@@ -493,5 +493,110 @@ describe('ZodResponse — throws-marked spec (exception body validation via inte
     expect(meta).toHaveProperty('200');
     expect(meta).toHaveProperty('404');
     expect(meta['404'].description).toBe('Not found');
+  });
+});
+
+// Helper for platform-write tests: drives a `ZodResponseInterceptor` against a custom response mock and
+// returns whichever write chain was actually invoked. The interceptor emits EMPTY after writing, so we
+// `lastValueFrom(..., { defaultValue: undefined })` to wait for completion without expecting a `next`.
+type PlatformProbe = { expressStatus?: number; expressBody?: unknown; fastifyCode?: number; fastifyBody?: unknown };
+const driveInterceptor = async <T extends object>(instance: T, method: keyof T & string, makeRes: () => unknown, ...args: unknown[]): Promise<unknown> => {
+  const interceptors = (Reflect.getMetadata(INTERCEPTORS_KEY, (instance as Record<string, unknown>)[method] as object) as NestInterceptor[] | undefined) ?? [];
+  const interceptor = interceptors.find((i) => i instanceof ZodResponseInterceptor);
+  if (!interceptor) throw new Error(`No ZodResponseInterceptor on ${method}`);
+  const res = makeRes();
+  const ctx = {
+    switchToHttp: () => ({ getResponse: () => res }),
+    getClass: () => instance.constructor,
+    getHandler: () => (instance as Record<string, unknown>)[method],
+  } as unknown as ExecutionContext;
+  const handler: CallHandler = {
+    handle: () =>
+      defer(() => {
+        try {
+          const v = ((instance as Record<string, (...a: unknown[]) => unknown>)[method] as (...a: unknown[]) => unknown).apply(instance, args);
+
+          return v instanceof Promise ? from(v) : of(v);
+        } catch (e) {
+          return throwError(() => e);
+        }
+      }),
+  };
+  await lastValueFrom(interceptor.intercept(ctx, handler), { defaultValue: undefined });
+
+  return res;
+};
+
+describe('ZodResponse — platform-agnostic write (Express vs Fastify feature detection)', () => {
+  class UserShape extends ZodDto(z.object({ id: z.uuid(), name: z.string() })) {}
+
+  it('writes via Express chain (.status().json()) when the response exposes .json', async () => {
+    class C {
+      get(): UserShape {
+        return { id: '00000000-0000-4000-8000-000000000000', name: 'A' } as never;
+      }
+    }
+    decorateAsResponse(C.prototype, 'get', UserShape, { schema: UserShape, status: 201 });
+    const probe: PlatformProbe = {};
+    const makeExpressRes = () => {
+      const r = {
+        status(code: number) {
+          probe.expressStatus = code;
+
+          return r;
+        },
+        json(body: unknown) {
+          probe.expressBody = body;
+
+          return r;
+        },
+      };
+
+      return r;
+    };
+    await driveInterceptor(new C(), 'get', makeExpressRes);
+    expect(probe.expressStatus).toBe(201);
+    expect(probe.expressBody).toMatchObject({ id: '00000000-0000-4000-8000-000000000000', name: 'A' });
+    expect(probe.fastifyCode).toBeUndefined();
+  });
+
+  it('writes via Fastify chain (.code().send()) when the response exposes .send but not .json', async () => {
+    class C {
+      get(): UserShape {
+        return { id: '00000000-0000-4000-8000-000000000000', name: 'A' } as never;
+      }
+    }
+    decorateAsResponse(C.prototype, 'get', UserShape, { schema: UserShape, status: 202 });
+    const probe: PlatformProbe = {};
+    const makeFastifyRes = () => {
+      const r = {
+        code(c: number) {
+          probe.fastifyCode = c;
+
+          return r;
+        },
+        send(body: unknown) {
+          probe.fastifyBody = body;
+
+          return r;
+        },
+      };
+
+      return r;
+    };
+    await driveInterceptor(new C(), 'get', makeFastifyRes);
+    expect(probe.fastifyCode).toBe(202);
+    expect(probe.fastifyBody).toMatchObject({ id: '00000000-0000-4000-8000-000000000000', name: 'A' });
+    expect(probe.expressStatus).toBeUndefined();
+  });
+
+  it('throws a clear error when neither Express nor Fastify chain is detected', async () => {
+    class C {
+      get(): UserShape {
+        return { id: '00000000-0000-4000-8000-000000000000', name: 'A' } as never;
+      }
+    }
+    decorateAsResponse(C.prototype, 'get', UserShape, UserShape);
+    await expect(driveInterceptor(new C(), 'get', () => ({}))).rejects.toThrow(/unsupported HTTP platform/);
   });
 });
