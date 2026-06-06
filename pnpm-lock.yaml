@@ -11,12 +11,6 @@ importers:
 
   .:
     devDependencies:
-      '@nestjs/common':
-        specifier: ^11.1.17
-        version: 11.1.17(reflect-metadata@0.2.2)(rxjs@7.8.2)
-      '@nestjs/swagger':
-        specifier: ^11.2.6
-        version: 11.2.6(@nestjs/common@11.1.17(reflect-metadata@0.2.2)(rxjs@7.8.2))(@nestjs/core@11.1.23)(reflect-metadata@0.2.2)
       eslint:
         specifier: ^9.39.1
         version: 9.39.4
@@ -35,12 +29,6 @@ importers:
       prettier:
         specifier: ^3.6.2
         version: 3.8.1
-      reflect-metadata:
-        specifier: ^0.2.2
-        version: 0.2.2
-      rxjs:
-        specifier: ^7.8.2
-        version: 7.8.2
       tsup:
         specifier: ^8.5.0
         version: 8.5.1(postcss@8.5.8)(typescript@5.9.3)
@@ -53,9 +41,6 @@ importers:
       vitest:
         specifier: ^3.2.3
         version: 3.2.4(@types/node@25.6.0)
-      zod:
-        specifier: ^4.4.3
-        version: 4.4.3
 
   examples/notes-app:
     dependencies:
@@ -117,16 +102,15 @@ importers:
       '@voznov/zod-dto':
         specifier: workspace:^
         version: link:../core
+      reflect-metadata:
+        specifier: '>=0.1.13'
+        version: 0.2.2
       rxjs:
         specifier: '>=7.0.0'
         version: 7.8.2
       zod:
         specifier: ^4.4.3
         version: 4.4.3
-    devDependencies:
-      '@types/node':
-        specifier: ^25.6.0
-        version: 25.6.0
 
 packages:
 

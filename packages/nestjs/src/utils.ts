@@ -1,8 +1,6 @@
-import assert from 'node:assert';
-
 export const redecorateFromReflect = (source: unknown, destination: unknown): void => {
-  assert(source, 'Redecorate from Reflect: source cannot be empty');
-  assert(destination, 'Redecorate from Reflect: destination cannot be empty');
+  if (!source) throw new Error('Redecorate from Reflect: source cannot be empty');
+  if (!destination) throw new Error('Redecorate from Reflect: destination cannot be empty');
 
   Reflect.getMetadataKeys(source).forEach((key) => {
     Reflect.defineMetadata(key, Reflect.getMetadata(key, source), destination);

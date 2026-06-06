@@ -34,11 +34,9 @@ The server listens on `http://localhost:3000`. Swagger UI is at `/docs`, raw Ope
 
 ## Linkage to library sources
 
-`package.json` references the workspace packages via `file:../../packages/{core,nestjs}` so changes to library source rebuild and propagate on `pnpm install`. To pick up a fresh library build:
+`package.json` references the workspace packages via `workspace:^` — pnpm symlinks them straight to `packages/{core,nestjs}`. To pick up library source changes:
 
 ```bash
 # from the repo root
 pnpm --filter @voznov/zod-dto --filter @voznov/zod-dto-nestjs build
-# from this directory
-pnpm install --no-frozen-lockfile
 ```
