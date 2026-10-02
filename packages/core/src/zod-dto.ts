@@ -3,7 +3,11 @@ import { isZodDtoClass, ZodDtoBase, type ZodDtoClass } from './base';
 import { notifyDtoCreated } from './register-on-create';
 
 export interface ZodDtoOptions<T extends z.ZodRawShape = z.ZodRawShape> {
-  /** Runs as `z.preprocess` so nested DTOs resolve their own hook during a parent's `safeParse`. */
+  /**
+   * Preprocesses raw input before validation — embedded in the DTO's own parse step, so nested DTOs
+   * resolve their own hook during a parent's `safeParse`. The DTO stays a `ZodObject` (shape,
+   * discriminated unions, Swagger). Discriminated unions match on the raw input, before `in` runs.
+   */
   in?: (data: unknown) => unknown;
   /**
    * Becomes `toJSON` on the instance prototype — `JSON.stringify` picks it up automatically,
@@ -14,14 +18,15 @@ export interface ZodDtoOptions<T extends z.ZodRawShape = z.ZodRawShape> {
 
 const perClassZod = new WeakMap<new () => object, object>();
 
-type ZodRunMethod = (payload: { value: unknown; issues: unknown[] }, ctx: unknown) => unknown;
+type ZodRunPayload = { value: unknown; issues: unknown[] };
+type ZodRunMethod = (payload: ZodRunPayload, ctx: z.core.ParseContextInternal) => ZodRunPayload | Promise<ZodRunPayload>;
 
 /**
  * Turns a Zod object schema into a DTO class — a constructor that's also a Zod schema, an `instanceof` target,
  * and a Swagger source. `class MyDto extends ZodDto(z.object({...})) {}` collapses the type and the schema into one name.
  *
  * Three call shapes:
- * - `ZodDto(schema, options?)` — the standard form. `options.in` runs as `z.preprocess` before validation; `options.out` becomes `toJSON` on the instance.
+ * - `ZodDto(schema, options?)` — the standard form. `options.in` preprocesses input before validation (inside the DTO's own parse step); `options.out` becomes `toJSON` on the instance.
  * - `ZodDto(existingDto)` — idempotent passthrough; chained derivations (`extends ZodDto(Base.omit({...}))`) don't blow up tsc.
  * - `ZodDto<Self>()(schema, options?)` — two-step form for subclasses with methods, propagates the subclass type through nested positions (`z.array(Self)`).
  */
@@ -39,7 +44,7 @@ export function ZodDto<T extends z.ZodRawShape>(
     return objectSchema as ZodDtoClass<z.ZodObject<T>>;
   }
 
-  const effectiveSchema = options?.in ? z.preprocess(options.in, objectSchema) : objectSchema;
+  const inHook = options?.in;
 
   class Dto extends ZodDtoBase {
     toJSON(this: z.infer<z.ZodObject<T>>) {
@@ -54,7 +59,11 @@ export function ZodDto<T extends z.ZodRawShape>(
   // a getter means every class (base + each `class X extends ZodDto(...)`) lazily gets its
   // own `_zod` keyed in a WeakMap, with the class captured in the getter's closure. The
   // `run` override then builds `new cls()` — the correct subclass, every time.
-  const baseZod = effectiveSchema._zod as z.core.$ZodObjectInternals<T> & { run: ZodRunMethod };
+  //
+  // `in` runs inside that override rather than as a `z.preprocess` wrapper: a wrapper would make the
+  // DTO a `ZodPipe`, whose run returns a fresh payload (hydration lost → no instance, no `out`), which
+  // hides `propValues` from discriminated unions and isn't a `ZodObject` for Swagger.
+  const baseZod = objectSchema._zod as z.core.$ZodObjectInternals<T> & { run: ZodRunMethod };
   const originalRun = baseZod.run;
   Object.defineProperty(result, '_zod', {
     configurable: true,
@@ -63,14 +72,35 @@ export function ZodDto<T extends z.ZodRawShape>(
       if (cached) return cached;
 
       const cls = this;
-      const classZod = Object.create(baseZod) as { run: ZodRunMethod };
-      classZod.run = (payload, ctx) => {
-        const r = originalRun.call(baseZod, payload, ctx);
+      const hydrate = (payload: ZodRunPayload): ZodRunPayload => {
         if (payload.issues.length === 0 && typeof payload.value === 'object' && payload.value !== null) {
           payload.value = Object.assign(new cls(), payload.value);
         }
 
-        return r;
+        return payload;
+      };
+      const runObject = (payload: ZodRunPayload, ctx: z.core.ParseContextInternal): ZodRunPayload | Promise<ZodRunPayload> => {
+        const r = originalRun.call(baseZod, payload, ctx);
+
+        return r instanceof Promise ? r.then(hydrate) : hydrate(r);
+      };
+      const classZod = Object.create(baseZod) as { run: ZodRunMethod };
+      classZod.run = (payload, ctx): ZodRunPayload | Promise<ZodRunPayload> => {
+        if (!inHook || ctx.direction === 'backward') return runObject(payload, ctx);
+
+        const input = inHook(payload.value);
+        if (input instanceof Promise) {
+          if (!ctx.async) throw new z.core.$ZodAsyncError();
+
+          return input.then(async (value) => {
+            payload.value = value;
+
+            return runObject(payload, ctx);
+          });
+        }
+        payload.value = input;
+
+        return runObject(payload, ctx);
       };
       perClassZod.set(this, classZod);
 
@@ -97,7 +127,7 @@ export function ZodDto<T extends z.ZodRawShape>(
   };
 
   // Override Zod wrapper methods so they reference `result` (the DTO class) directly.
-  // Without this, TestDto.optional() wraps effectiveSchema (the raw ZodObject), not TestDto,
+  // Without this, TestDto.optional() wraps the raw ZodObject, not TestDto,
   // so isZodDtoClass() misses the nested DTO during swagger generation.
   //
   // Casts: `ZodDtoClass<S>` is `Omit<$ZodNarrow<S, Self>, ZodDtoMethods> & ZodDtoMethods & new() => infer<S>`,
@@ -113,8 +143,44 @@ export function ZodDto<T extends z.ZodRawShape>(
   result.array = function (this: typeof result) {
     return z.array(this);
   } as typeof result.array;
+  // Same for the rest of the wrapping builders: Zod's own versions are bound to the raw object
+  // schema, so the wrapper would parse without hydration — no instance, and `out` never fires.
+  // `describe`/`meta`/`refine` aren't here: they clone via the `ZodObject` constructor.
+  result.exactOptional = function (this: typeof result) {
+    return z.exactOptional(this);
+  } as typeof result.exactOptional;
+  result.nullish = function (this: typeof result) {
+    return z.optional(z.nullable(this));
+  } as typeof result.nullish;
+  result.nonoptional = function (this: typeof result, params?: Parameters<typeof result.nonoptional>[0]) {
+    return z.nonoptional(this, params);
+  } as typeof result.nonoptional;
+  result.default = function (this: typeof result, value: unknown) {
+    return z._default(this, value as never);
+  } as typeof result.default;
+  result.prefault = function (this: typeof result, value: unknown) {
+    return z.prefault(this, value as never);
+  } as typeof result.prefault;
+  result.catch = function (this: typeof result, value: unknown) {
+    return z.catch(this, value as never);
+  } as typeof result.catch;
+  result.readonly = function (this: typeof result) {
+    return z.readonly(this);
+  } as typeof result.readonly;
+  result.or = function (this: typeof result, other: z.core.SomeType) {
+    return z.union([this, other]);
+  } as typeof result.or;
+  result.and = function (this: typeof result, other: z.core.SomeType) {
+    return z.intersection(this, other);
+  } as typeof result.and;
+  result.pipe = function (this: typeof result, target: z.core.$ZodType) {
+    return z.pipe(this, target as never);
+  } as typeof result.pipe;
+  result.transform = function (this: typeof result, fn: Parameters<typeof z.transform>[0]) {
+    return z.pipe(this, z.transform(fn) as never);
+  } as unknown as typeof result.transform;
 
-  // Delegate to raw objectSchema (bypass the `in`-wrapped ZodPipe) and re-wrap as a DTO.
+  // Delegate to raw objectSchema and re-wrap as a DTO.
   // Options don't forward: a narrowed/extended shape would invalidate `out`'s typed argument.
   // The `@ts-expect-error` is a deliberate local escape hatch: zod 4.4 tightened structural
   // shape inference inside `ZodObject.extend/omit/pick` such that our `ZodDtoMethods` interface's
@@ -135,10 +201,10 @@ export function ZodDto<T extends z.ZodRawShape>(
   const proxy = new Proxy(result, {
     get(target, prop, receiver) {
       if (prop in target) return Reflect.get(target, prop, receiver);
-      if (prop in effectiveSchema) {
-        const v = (effectiveSchema as unknown as Record<string | symbol, unknown>)[prop as string];
+      if (prop in objectSchema) {
+        const v = (objectSchema as unknown as Record<string | symbol, unknown>)[prop as string];
 
-        return typeof v === 'function' ? v.bind(effectiveSchema) : v;
+        return typeof v === 'function' ? v.bind(objectSchema) : v;
       }
 
       return undefined;

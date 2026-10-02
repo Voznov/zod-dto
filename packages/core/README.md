@@ -8,6 +8,8 @@ Framework-agnostic DTO factory built on Zod 4. Turn a Zod object schema into a D
 pnpm add @voznov/zod-dto zod
 ```
 
+Requires `zod` ≥ 4.3.
+
 > Using NestJS? See [`@voznov/zod-dto-nestjs`](https://www.npmjs.com/package/@voznov/zod-dto-nestjs) — validation pipe + automatic OpenAPI/Swagger generation (`.default`, `.describe`, recursive schemas, etc. are forwarded to the spec without manual `@ApiProperty`).
 
 ## Quick start
@@ -41,7 +43,9 @@ if (r.success) r.data instanceof UserDto; // true
 
 ## `options.in` — input preprocessor
 
-Runs as `z.preprocess` before validation. Schema-embedded, so nested DTOs apply their own `in` during a parent's `safeParse`.
+Runs before any validation of the DTO — field checks and object-level `.refine` only ever see the `in`-normalized value, and issue paths point at it. It lives inside the DTO's own parse step (same semantics as `z.preprocess`, async `in` included under `parseAsync`), so nested DTOs apply their own `in` during a parent's `safeParse`, and the DTO stays a plain `ZodObject` — instances, `out`, `.shape`, discriminated unions and Swagger work the same as without `in`.
+
+> **Discriminated unions route on the raw input.** The union reads the discriminator *before* handing the value to an option — which option's `in` to run depends on that routing. If `in` renames or remaps the discriminator itself, use `z.discriminatedUnion(key, options, { unionFallback: true })` (falls back to trying each option, `in` first), a plain `z.union`, or normalize once above the union (`z.preprocess(fn, union)` / `toDto.with(fn)`).
 
 ```ts
 class UserDto extends ZodDto(z.object({ userId: z.number(), firstName: z.string() }), {
@@ -95,13 +99,15 @@ Accepts either a bare function (`toDto.with(fn)`) or an options object. Chained 
 
 - `preprocessors: ((data: unknown) => unknown)[]` — transform input before validation, applied left-to-right.
 - `observers: ((data: unknown) => void)[]` — side-effect hooks fired *after* a successful parse (logging, metrics, tagging). The parsed object is passed by reference, so observer mutations *will* leak into the result; treat them as advisory.
-- `errorClass: new (issues: string[]) => ZodDtoValidationError` — constructor used when validation fails. Useful for differentiating boundary errors in exception filters / catch chains:
+- `errorClass: new (issues: string[]) => Error` — constructor used when validation fails, called with the formatted issues. Useful for differentiating boundary errors in exception filters / catch chains:
 
   ```ts
   class DbValidationError extends ZodDtoValidationError {}
   const fromDb = toDto.with({ preprocessors: [snakeToCamel], errorClass: DbValidationError });
   // try { fromDb(UserDto, row) } catch (e) { if (e instanceof DbValidationError) ... }
   ```
+
+  It doesn't have to extend `ZodDtoValidationError` — any `Error` subclass with a `(issues: string[])` constructor works, so failures can land directly in your app's own error hierarchy (`toDto.with({ errorClass: AppBadRequestError })`).
 
 Inline options on the call site (`toDto(schema, data, { errorClass: ... })`) override preset values — the latest `errorClass` wins, while `preprocessors` and `observers` always concatenate.
 

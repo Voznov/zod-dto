@@ -1,5 +1,4 @@
-import { BadRequestException, Injectable, type PipeTransform } from '@nestjs/common';
-import { type ArgumentMetadata } from '@nestjs/common/interfaces';
+import { type ArgumentMetadata, BadRequestException, Injectable, type PipeTransform } from '@nestjs/common';
 import { formatZodIssues, isZodDtoClass } from '@voznov/zod-dto';
 
 export interface ZodValidationPipeOptions {
@@ -10,8 +9,8 @@ export interface ZodValidationPipeOptions {
 /**
  * Global validation pipe for `@Body()` / `@Param()` / `@Query()` parameters typed as `ZodDto` classes.
  * Engages only when the parameter's metatype is a `ZodDtoClass`; everything else (primitives, plain
- * classes, class-validator DTOs) passes through untouched — safe to register globally alongside an
- * existing setup.
+ * classes, class-validator DTOs) passes through untouched. A class-validator `ValidationPipe` registered
+ * next to it does *not* skip `ZodDto` parameters — see "Gradual migration" in the README.
  */
 @Injectable()
 export class ZodValidationPipe implements PipeTransform {

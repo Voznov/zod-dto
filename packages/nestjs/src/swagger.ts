@@ -1,9 +1,13 @@
-import { ApiExtraModels, ApiProperty, type ApiPropertyOptions, refs } from '@nestjs/swagger';
-import type { ReferenceObject, SchemaObject } from '@nestjs/swagger/dist/interfaces/open-api-spec.interface';
-import type { SchemaObjectMetadata } from '@nestjs/swagger/dist/interfaces/schema-object-metadata.interface';
+import { ApiExtraModels, ApiProperty, type ApiPropertyOptions, type OpenAPIObject, refs } from '@nestjs/swagger';
 import { isZodDtoClass, type ZodDtoClass } from '@voznov/zod-dto';
 import { z } from 'zod';
 import { mapValues } from './utils';
+
+// Derived from the public `OpenAPIObject`: `@nestjs/swagger` >= 11.4 ships an `exports` map, so deep
+// `dist/interfaces/*` imports stop resolving (here and in our emitted .d.ts) under node16/bundler resolution.
+type SchemaOrReference = NonNullable<NonNullable<OpenAPIObject['components']>['schemas']>[string];
+type ReferenceObject = Extract<SchemaOrReference, { $ref: string }>;
+type SchemaObject = Exclude<SchemaOrReference, ReferenceObject>;
 
 const schemaObjectToApiPropertyOptions = (so: SchemaObject, selfRequired: boolean): ApiPropertyOptions => {
   if ('oneOf' in so || 'anyOf' in so || 'allOf' in so) {
@@ -16,7 +20,7 @@ const schemaObjectToApiPropertyOptions = (so: SchemaObject, selfRequired: boolea
     return {
       ...so,
       type: 'object',
-      properties: (so.properties ?? {}) as Record<string, SchemaObjectMetadata>,
+      properties: (so.properties ?? {}) as NonNullable<Extract<ApiPropertyOptions, { type?: 'object' }>['properties']>,
       selfRequired,
     };
   }
@@ -49,11 +53,13 @@ const lazyInProgress = new Set<z.ZodLazy>();
 
 export const applySwaggerDecorators = (schema: z.core.$ZodType): { so: SchemaObject; selfRequired: boolean; innerSchemas: Set<ZodDtoClass> } => {
   const result = applyDecoratorsImpl(schema);
-  // `.describe(text)` → OpenAPI `description`. Read at every recursion level so the text
-  // lands in the spec whether it's set on a wrapper (`.optional().describe(...)`) or on
-  // the inner type (`.describe(...).optional()`).
-  const description = (schema as z.ZodType).description;
-  if (description) result.so = { ...result.so, description };
+  // `.describe(text)` / `.meta({...})` → merged into the OpenAPI schema, the way `z.toJSONSchema`
+  // merges registry metadata (minus `id`). Read at every recursion level so it lands in the spec
+  // whether it's set on a wrapper (`.optional().describe(...)`) or on the inner type.
+  // Also the escape hatch for wire formats Zod can't see, e.g. `z.bigint().meta({ type: 'string' })`
+  // when bigints are serialized as strings.
+  const { id: _id, ...meta } = z.globalRegistry.get(schema) ?? {};
+  if (Object.keys(meta).length > 0) result.so = { ...result.so, ...meta } as SchemaObject;
 
   return result;
 };

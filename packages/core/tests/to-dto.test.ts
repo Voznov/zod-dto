@@ -169,6 +169,24 @@ describe('toDto', () => {
       class Inline extends ZodDtoValidationError {}
       expect(() => fromDb(ItemDto, { id: 'bad' }, { errorClass: Inline })).toThrow(Inline);
     });
+
+    it('accepts an error class from a foreign hierarchy (not a ZodDtoValidationError)', () => {
+      class AppError extends Error {}
+      class AppBadRequestError extends AppError {
+        constructor(public readonly errors: string[]) {
+          super(errors.join('; '));
+        }
+      }
+      const fromDb = toDto.with({ errorClass: AppBadRequestError });
+      try {
+        fromDb(ItemDto, { id: 'bad' });
+        expect.unreachable('should have thrown');
+      } catch (e) {
+        expect(e).toBeInstanceOf(AppBadRequestError);
+        expect(e).not.toBeInstanceOf(ZodDtoValidationError);
+        expect((e as AppBadRequestError).errors.length).toBeGreaterThan(0);
+      }
+    });
   });
 
   describe('toDto.with — observers', () => {

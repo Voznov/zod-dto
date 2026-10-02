@@ -22,7 +22,8 @@ const summarize = (issues: string[]): string => {
  * Thrown by `toDto`, `ZodValidationPipe`, and `@ZodSerialize` / `@ZodResponse` on validation failure.
  * `.issues: string[]` carries the formatted issues; `.message` is a short summary suitable for logs.
  * Subclass it (e.g. `class DbValidationError extends ZodDtoValidationError {}`) and pass via
- * `errorClass` option to differentiate boundary errors in exception filters.
+ * `errorClass` option to differentiate boundary errors in exception filters — or pass any other
+ * `new (issues: string[]) => Error` to map failures straight onto your app's own error hierarchy.
  */
 export class ZodDtoValidationError extends Error {
   public readonly issues: string[];

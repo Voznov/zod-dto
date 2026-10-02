@@ -13,6 +13,8 @@ NestJS adapter for [`@voznov/zod-dto`](https://www.npmjs.com/package/@voznov/zod
 pnpm add @voznov/zod-dto-nestjs @voznov/zod-dto @nestjs/common @nestjs/swagger zod
 ```
 
+Requires `zod` ≥ 4.3, `@nestjs/common` ≥ 10, `@nestjs/swagger` ≥ 8.
+
 ## Quick start
 
 Register the pipe globally, then use DTO classes as controller parameter types:
@@ -62,7 +64,34 @@ export class UsersController {
 
 ## Gradual migration
 
-`ZodValidationPipe` only engages when the parameter's metatype is a `ZodDtoClass` — every other type (primitives, plain classes, class-validator DTOs with `ValidationPipe`) passes through untouched. Safe to register globally alongside an existing setup; convert DTOs one at a time.
+`ZodValidationPipe` only engages when the parameter's metatype is a `ZodDtoClass` — every other type (primitives, plain classes, class-validator DTOs) passes through untouched; convert DTOs one at a time.
+
+The other direction is on your side: Nest's class-validator `ValidationPipe` does **not** skip `ZodDto` parameters. A `ZodDto` carries no class-validator metadata, so:
+
+| `ValidationPipe` options     | What happens to a `ZodDto` body                                                                                |
+| ---------------------------- | -------------------------------------------------------------------------------------------------------------- |
+| defaults                     | passes through                                                                                                 |
+| `whitelist: true`            | every field stripped — the handler silently gets `{}` (or a validation error, if `ZodValidationPipe` runs second) |
+| `forbidNonWhitelisted: true` | rejected — `property … should not exist`                                                                       |
+| `forbidUnknownValues: true`  | rejected — `an unknown value was passed to the validate function`                                              |
+
+While both kinds of DTOs coexist, keep class-validator off `ZodDto` parameters by overriding `toValidate` — same options, nothing else changes:
+
+```ts
+import { type ArgumentMetadata, ValidationPipe } from '@nestjs/common';
+import { isZodDtoClass } from '@voznov/zod-dto';
+import { ZodValidationPipe } from '@voznov/zod-dto-nestjs';
+
+class ClassValidatorPipe extends ValidationPipe {
+  protected override toValidate(metadata: ArgumentMetadata): boolean {
+    return !isZodDtoClass(metadata.metatype) && super.toValidate(metadata);
+  }
+}
+
+app.useGlobalPipes(new ClassValidatorPipe({ whitelist: true, transform: true }), new ZodValidationPipe());
+```
+
+Once the last class-validator DTO is gone, drop `ClassValidatorPipe` together with `class-validator` / `class-transformer`.
 
 ## Swagger integration
 
@@ -77,6 +106,8 @@ Supported shapes: scalars, objects (nested), arrays, tuples, records, enums, lit
 > ⚠️ **Lazy defaults are frozen at decoration time.** For `.default(() => ...)`, the thunk is invoked **once** when the swagger metadata is generated, and the resolved value is baked into the spec. Anything non-stable — `Date.now()`, `randomUUID()`, `new Date()` — will freeze at the value the server happened to produce on startup, and every endpoint's example in your docs will show that one stale value. Use a stable thunk, or a literal default.
 
 `.describe(text)` is forwarded to the OpenAPI `description` keyword. Works on the wrapper or on the inner type — `z.string().describe('Login email').optional()` and `z.string().optional().describe('Login email')` both end up with `description: 'Login email'` in the spec.
+
+`.meta({...})` is merged into the generated schema the way `z.toJSONSchema` merges registry metadata (everything except `id`): `title`, `example`, `deprecated`, … It's also the escape hatch for wire formats the schema can't see — e.g. bigints serialized as strings via `BigInt.prototype.toJSON`: `z.coerce.bigint().meta({ type: 'string', format: 'int64' })` instead of the default `integer`/`int64`.
 
 `.refine(...)` validators run at runtime (in `ZodValidationPipe` for requests, in `@ZodSerialize` / `@ZodResponse` for responses) but are **not** reflected in the spec — JSON Schema can't express custom predicates, and a single `description` for a chain of refines (`.refine(...).refine(...).refine(...)`) would be ambiguous. Put human-readable docs in `.describe(...)` instead.
 
@@ -93,6 +124,23 @@ class PaginatedNotes extends ZodDto(z.object({ items: z.array(NoteDto) })) {}
 ```
 
 Both forms parse identically, but only the second one keeps the spec DRY — `$ref` instead of an inlined copy. Use the DTO class itself in nested positions whenever you have one.
+
+### Metadata on a DTO-typed field
+
+`.describe()` / `.meta()` called directly on a DTO class clone it as a plain `ZodObject`: the field loses the DTO identity — the spec inlines the shape instead of a `$ref`, and parsing no longer hydrates an instance (so `out` doesn't fire either). Put the metadata on a wrapper instead; wrappers keep the class, and the metadata lands next to the `$ref`:
+
+```ts
+class GameDto extends ZodDto(
+  z.object({
+    // ❌ Inline shape, plain object at runtime.
+    legacy: TableSettingsDto.meta({ deprecated: true }),
+    // ✅ `{ oneOf: [{ $ref: '#/components/schemas/TableSettingsDto' }], deprecated: true }`, instance at runtime.
+    settings: z.lazy(() => TableSettingsDto).meta({ deprecated: true }),
+    // ✅ An optional field already has a wrapper to carry it.
+    extra: TableSettingsDto.optional().describe('Overrides for this game'),
+  }),
+) {}
+```
 
 ### Recursive schemas (`z.lazy` / `lazyDto`)
 

@@ -155,6 +155,61 @@ describe('applySwaggerDecorators', () => {
     });
   });
 
+  describe('meta()', () => {
+    it('overrides the inferred representation (bigint serialized as string)', () => {
+      const { so } = applySwaggerDecorators(z.bigint().meta({ type: 'string', format: 'int64', example: '1' }));
+      expect(so).toEqual({ type: 'string', format: 'int64', example: '1' });
+    });
+
+    it('does not leak the registry `id` into the schema', () => {
+      const { so } = applySwaggerDecorators(z.string().meta({ id: 'Name', title: 'Name' }));
+      expect(so).toEqual({ type: 'string', title: 'Name' });
+    });
+
+    it('meta({ deprecated }) on a DTO field lands in @ApiProperty metadata', () => {
+      class LegacyDto extends ZodDto(z.object({ old: z.string().meta({ deprecated: true }) })) {}
+      applySwaggerDecorators(LegacyDto);
+      const meta = Reflect.getMetadata('swagger/apiModelProperties', LegacyDto.prototype, 'old') as { deprecated?: boolean };
+      expect(meta).toMatchObject({ deprecated: true });
+    });
+
+    it('meta on a wrapper of a DTO field keeps the $ref and adds the metadata next to it', () => {
+      class SettingsDto extends ZodDto(z.object({ seats: z.int() })) {}
+      class HolderDto extends ZodDto(
+        z.object({
+          legacy: z.lazy(() => SettingsDto).meta({ deprecated: true }),
+          extra: SettingsDto.optional().describe('Overrides'),
+        }),
+      ) {}
+      applySwaggerDecorators(HolderDto);
+
+      const ref = [{ $ref: getSchemaPath(SettingsDto) }];
+      expect(Reflect.getMetadata('swagger/apiModelProperties', HolderDto.prototype, 'legacy')).toMatchObject({ oneOf: ref, deprecated: true, required: true });
+      expect(Reflect.getMetadata('swagger/apiModelProperties', HolderDto.prototype, 'extra')).toMatchObject({ oneOf: ref, description: 'Overrides', required: false });
+    });
+  });
+
+  describe('DTO with `in` hook', () => {
+    const toCamel = (data: unknown) => data;
+
+    it('is decorated as a component ($ref) with @ApiProperty on its fields', () => {
+      class SnakeDto extends ZodDto(z.object({ userId: z.number() }), { in: toCamel }) {}
+      const { so, innerSchemas } = applySwaggerDecorators(SnakeDto);
+      expect(so).toEqual({ oneOf: [{ $ref: getSchemaPath(SnakeDto) }] });
+      expect([...innerSchemas]).toContain(SnakeDto);
+      expect(Reflect.getMetadata('swagger/apiModelProperties', SnakeDto.prototype, 'userId')).toMatchObject({ type: 'number', required: true });
+    });
+
+    it('discriminatedUnion of `in` DTOs still emits the discriminator mapping', () => {
+      class CatInDto extends ZodDto(z.object({ kind: z.literal('cat') }), { in: toCamel }) {}
+      class DogInDto extends ZodDto(z.object({ kind: z.literal('dog') }), { in: toCamel }) {}
+      applySwaggerDecorators(CatInDto);
+      applySwaggerDecorators(DogInDto);
+      const { so } = applySwaggerDecorators(z.discriminatedUnion('kind', [CatInDto, DogInDto]));
+      expect(so.discriminator?.mapping).toEqual({ cat: getSchemaPath(CatInDto), dog: getSchemaPath(DogInDto) });
+    });
+  });
+
   describe('wrappers', () => {
     it('optional marks selfRequired as false', () => {
       const { selfRequired } = applySwaggerDecorators(z.string().optional());
@@ -301,15 +356,26 @@ describe('applySwaggerDecorators', () => {
       expect(innerSchemas.has(OuterDto)).toBe(true);
     });
 
-    // `.describe()` / `.nullish()` / `.default()` on a DTO clone the schema and lose the DTO
-    // identity, so the walker emits an inline-object shape instead of a `$ref`. The shape must
-    // still carry the inner `required: string[]`. NestJS Swagger uses `selfRequired: boolean`
-    // as a separate parent-required marker — using `required` for both squashes the array.
+    // `.describe()` on a DTO clones the schema and loses the DTO identity, so the walker emits an
+    // inline-object shape instead of a `$ref`. The shape must still carry the inner `required: string[]`.
+    // NestJS Swagger uses `selfRequired: boolean` as a separate parent-required marker — using
+    // `required` for both squashes the array.
     it('inline-object emit preserves inner required[] and tracks parent-required via selfRequired', () => {
       class InnerDto extends ZodDto(z.object({ id: z.uuid(), note: z.string().optional() })) {}
+      class WrapperDto extends ZodDto(z.object({ desc: InnerDto.describe('with desc') })) {}
+
+      applySwaggerDecorators(WrapperDto);
+
+      const meta = Reflect.getMetadata('swagger/apiModelProperties', WrapperDto.prototype, 'desc') as { required?: string[]; selfRequired?: boolean };
+      expect(meta.required).toEqual(['id']);
+      expect(meta.selfRequired).toBe(true);
+    });
+
+    // `.nullish()` / `.default()` wrap the DTO class itself (like `.optional()`), so they stay a `$ref`.
+    it('nullish() / default() on a DTO keep the $ref and mark the field optional', () => {
+      class InnerDto extends ZodDto(z.object({ id: z.uuid() })) {}
       class WrapperDto extends ZodDto(
         z.object({
-          desc: InnerDto.describe('with desc'),
           nullish: InnerDto.nullish(),
           defaulted: InnerDto.default({ id: '00000000-0000-4000-8000-00000000aaaa' }),
         }),
@@ -317,14 +383,10 @@ describe('applySwaggerDecorators', () => {
 
       applySwaggerDecorators(WrapperDto);
 
-      // Inner required is the array of `InnerDto`'s required fields — only `id`, not `note`.
-      // selfRequired is the parent-required boolean: `.describe()` keeps the field required,
-      // `.nullish()` and `.default()` make it optional in the parent.
-      const expectations: Record<string, boolean> = { desc: true, nullish: false, defaulted: false };
-      for (const [field, expectedSelfRequired] of Object.entries(expectations)) {
-        const meta = Reflect.getMetadata('swagger/apiModelProperties', WrapperDto.prototype, field) as { required?: string[]; selfRequired?: boolean };
-        expect(meta.required).toEqual(['id']);
-        expect(meta.selfRequired).toBe(expectedSelfRequired);
+      for (const field of ['nullish', 'defaulted']) {
+        const meta = Reflect.getMetadata('swagger/apiModelProperties', WrapperDto.prototype, field) as { oneOf?: unknown[]; required?: boolean };
+        expect(meta.oneOf).toEqual([{ $ref: getSchemaPath(InnerDto) }]);
+        expect(meta.required).toBe(false);
       }
     });
   });

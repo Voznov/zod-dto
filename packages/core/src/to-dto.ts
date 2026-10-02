@@ -5,14 +5,17 @@ import { formatZodIssues, ZodDtoValidationError } from './errors';
 type ToDtoResult<T extends z.ZodType> = T extends new () => infer U ? U : z.infer<T>;
 type Preprocessor = (data: unknown) => unknown;
 type Observer = (data: unknown) => void;
-type ErrorClass = new (issues: string[]) => ZodDtoValidationError;
+type ErrorClass = new (issues: string[]) => Error;
 
 export type ToDtoOptions = {
   /** Transform input before validation, applied left-to-right. */
   preprocessors?: Preprocessor[];
   /** Side-effect hooks fired after a successful parse (logging, metrics, tagging). Return value is ignored. */
   observers?: Observer[];
-  /** Constructor used when validation fails. Defaults to `ZodDtoValidationError`. */
+  /**
+   * Constructor used when validation fails, called with the formatted issues. Defaults to `ZodDtoValidationError`.
+   * Any `Error` subclass works — a `ZodDtoValidationError` subclass, or your app's own error hierarchy.
+   */
   errorClass?: ErrorClass;
 };
 
@@ -59,8 +62,11 @@ const runToDto = <T extends z.ZodType | ZodDtoClass, Async extends boolean>(
   options: ToDtoOptions,
   async: Async,
 ): Async extends true ? Promise<ToDtoResult<T>> : ToDtoResult<T> => {
-  const finalSchema = z.preprocess(pipe(options.preprocessors ?? []), schema);
-  const process = (result: z.ZodSafeParseResult<z.core.output<T>>): ToDtoResult<T> => {
+  // Preprocessors run here rather than via a per-call `z.preprocess(...)` wrapper: same semantics,
+  // without building (and JIT-compiling nothing for) a throwaway schema on every call.
+  const preprocessors = options.preprocessors ?? [];
+  const input = preprocessors.length > 0 ? pipe(preprocessors)(data) : data;
+  const process = (result: z.ZodSafeParseResult<unknown>): ToDtoResult<T> => {
     if (!result.success) {
       const ErrorCtor = options.errorClass ?? ZodDtoValidationError;
       throw new ErrorCtor(formatZodIssues(result.error.issues));
@@ -71,7 +77,14 @@ const runToDto = <T extends z.ZodType | ZodDtoClass, Async extends boolean>(
     return result.data as ToDtoResult<T>;
   };
 
-  return (async ? finalSchema.safeParseAsync(data).then(process) : process(finalSchema.safeParse(data))) as Async extends true ? Promise<ToDtoResult<T>> : ToDtoResult<T>;
+  if (async) {
+    return Promise.resolve(input)
+      .then(async (value) => schema.safeParseAsync(value))
+      .then(process) as Async extends true ? Promise<ToDtoResult<T>> : ToDtoResult<T>;
+  }
+  if (input instanceof Promise) throw new z.core.$ZodAsyncError();
+
+  return process(schema.safeParse(input)) as Async extends true ? Promise<ToDtoResult<T>> : ToDtoResult<T>;
 };
 
 const getToDto = (prevOptions?: ToDtoOptions): ToDto =>

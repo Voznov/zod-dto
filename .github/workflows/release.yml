@@ -17,9 +17,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      # pnpm version comes from `packageManager` in package.json
       - uses: pnpm/action-setup@v4
-        with:
-          version: 10
 
       # Node 24 LTS ships with npm 11.x, which has OIDC trusted-publishing support
       # (npm 10 from Node 22 lacks it, and `npm install -g npm@latest` breaks the
