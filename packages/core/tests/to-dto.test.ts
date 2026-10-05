@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { z } from 'zod';
-import { toDto, ZodDto, ZodDtoValidationError } from '../src';
+import { type AnyZodDtoClass, toDto, ZodDto, ZodDtoValidationError } from '../src';
 
 describe('toDto', () => {
   const ItemDto = ZodDto(
@@ -247,6 +247,80 @@ describe('toDto', () => {
       const traced = toDto.with({ observers: [(v) => seen.push(v)] });
       await traced.async(AsyncDto, { email: 'a@b' });
       expect(seen).toEqual([{ email: 'a@b' }]);
+    });
+  });
+
+  describe('root — path prefix for the formatted issues', () => {
+    const issuesOf = (fn: () => unknown): string[] => {
+      try {
+        fn();
+      } catch (e) {
+        return (e as ZodDtoValidationError).issues;
+      }
+
+      return expect.unreachable('should have thrown');
+    };
+
+    it('prefixes every issue', () => {
+      expect(
+        issuesOf(() =>
+          toDto(
+            z.array(ItemDto),
+            [
+              { id: 1, label: 'a' },
+              { id: 'x', label: 'b' },
+            ],
+            { root: 'rows' },
+          ),
+        ),
+      ).toEqual([expect.stringMatching(/^rows\[1\]\.id: /)]);
+      expect(issuesOf(() => toDto(ItemDto, { id: 'x', label: 'b' }, { root: 'Instance' }))).toEqual([expect.stringMatching(/^Instance\.id: /)]);
+    });
+
+    it('last .with(root) wins, the call site overrides the preset', () => {
+      const preset = toDto.with({ root: 'a' }).with({ root: 'b' });
+      expect(issuesOf(() => preset(ItemDto, { id: 'x', label: 'b' }))).toEqual([expect.stringMatching(/^b\.id: /)]);
+      expect(issuesOf(() => preset(ItemDto, { id: 'x', label: 'b' }, { root: 'c' }))).toEqual([expect.stringMatching(/^c\.id: /)]);
+    });
+
+    it('applies on the async path', async () => {
+      await expect(toDto.async(ItemDto, { id: 'x', label: 'b' }, { root: 'row' })).rejects.toMatchObject({ issues: [expect.stringMatching(/^row\.id: /)] });
+    });
+  });
+
+  describe('AnyZodDtoClass<T> — generic helpers over any DTO class', () => {
+    const load = <T extends object>(dto: AnyZodDtoClass<T>, row: unknown): T => toDto(dto, row);
+
+    class PlainDto extends ZodDto(z.object({ id: z.number() })) {}
+    class WithMethodDto extends PlainDto {
+      declare note?: string;
+      double() {
+        return this.id * 2;
+      }
+    }
+    class GenericDto<M> extends ZodDto(z.object({ id: z.number() })) {
+      declare meta?: M;
+    }
+
+    it('accepts a DTO class, a subclass with declared fields / methods and a generic subclass', () => {
+      const plain: PlainDto = load(PlainDto, { id: 1 });
+      const withMethod: WithMethodDto = load(WithMethodDto, { id: 2 });
+      const generic: GenericDto<{ tag: string }> = load(GenericDto<{ tag: string }>, { id: 3 });
+      expect(plain).toBeInstanceOf(PlainDto);
+      expect(withMethod.double()).toBe(4);
+      expect(generic).toBeInstanceOf(GenericDto);
+    });
+
+    it('accepts a loose DTO and an `in`/`out` DTO', () => {
+      class LooseDto extends ZodDto(z.looseObject({})) {}
+      class InDto extends ZodDto(z.object({ id: z.number() }), { in: (data) => data, out: ({ id }) => ({ id }) }) {}
+      expect(load(LooseDto, { a: 1 })).toEqual({ a: 1 });
+      expect(load(InDto, { id: 1 })).toBeInstanceOf(InDto);
+    });
+
+    it('rejects a plain Zod schema at compile time', () => {
+      // @ts-expect-error — not constructible
+      expect(() => load(z.object({ id: z.number() }), { id: 1 })).not.toThrow();
     });
   });
 });

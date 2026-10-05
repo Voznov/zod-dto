@@ -108,8 +108,9 @@ Accepts either a bare function (`toDto.with(fn)`) or an options object. Chained 
   ```
 
   It doesn't have to extend `ZodDtoValidationError` — any `Error` subclass with a `(issues: string[])` constructor works, so failures can land directly in your app's own error hierarchy (`toDto.with({ errorClass: AppBadRequestError })`).
+- `root: string` — path the value sits at in a larger context, prepended to every formatted issue: `toDto(z.array(RowDto), rows, { root: 'rows' })` → `rows[1].count: …`.
 
-Inline options on the call site (`toDto(schema, data, { errorClass: ... })`) override preset values — the latest `errorClass` wins, while `preprocessors` and `observers` always concatenate.
+Inline options on the call site (`toDto(schema, data, { errorClass: ... })`) override preset values — the latest `errorClass` / `root` wins, while `preprocessors` and `observers` always concatenate.
 
 For schemas with async refines or transforms, use `toDto.async(...)` (or `.async(...)` on the function returned by `.with(...)`) — it routes through `safeParseAsync`, returns `Promise<result>`, and preserves the same throw contract on failure:
 
@@ -171,6 +172,26 @@ result.points[0].label(); // OK — no cast
 ```
 
 The generic fills `Self` so `z.infer<>` carries the subclass type; the empty `()` then receives the schema with `T` properly inferred (TypeScript can't do both partial-explicit generics and inference in one call).
+
+To write a helper over *any* DTO class, type the parameter as `AnyZodDtoClass<T>` — it accepts every DTO class and subclass, and infers `T` from the constructor, so `declare`d fields, methods and generic parameters survive:
+
+```ts
+import { type AnyZodDtoClass, toDto } from '@voznov/zod-dto';
+
+const fromRow = <T extends object>(dto: AnyZodDtoClass<T>, row: unknown): T => toDto(dto, row, { root: dto.name });
+
+const p = fromRow(MyPoint, { x: 3, y: 4 }); // MyPoint
+```
+
+## Loose, strict and catchall objects
+
+The instance type follows the object's config, the way `z.infer` does: a loose object gets an `unknown` index signature, `.catchall(X)` one typed by `X`, a strict or default object none. So a free-form DTO can still declare the fields it knows about:
+
+```ts
+class MetricsDto extends ZodDto(z.looseObject({ ts: z.number() })) {
+  declare cpu?: number; // kept at runtime as an unknown key, typed here
+}
+```
 
 ## Composition
 
@@ -279,6 +300,12 @@ class DogDto extends ZodDto(z.object({ kind: z.literal('dog'), name: z.string() 
 class OwnerDto extends ZodDto(z.object({ pet: z.discriminatedUnion('kind', [CatDto, DogDto]) })) {}
 ```
 
+`.meta({...})` / `.describe(text)` on a DTO class put the metadata on a `z.lazy` wrapper around the class, so the field still parses into an instance (and stays a `$ref` in Swagger). The wrapper is a schema, not a class — `extends AddressDto.describe(...)` or `.shape` on it won't compile; `AddressDto.meta()` without arguments still reads the schema's own metadata.
+
+```ts
+class PersonDto extends ZodDto(z.object({ address: AddressDto.describe('Home address') })) {}
+```
+
 ## Error handling
 
 ```ts
@@ -293,6 +320,8 @@ try {
   }
 }
 ```
+
+Parsing a piece of a larger structure? Pass `root` so the paths read from the top: `toDto(UserDto, bad, { root: 'users[3]' })` → `users[3].email: Invalid email`. `formatZodIssues(issues, { root })` does the same for issues you get from `safeParse` yourself.
 
 ## Recipes
 
@@ -348,12 +377,13 @@ class ProfileDto extends ZodDto(z.object({ userId: z.uuid(), secret: z.string() 
 | Export                     | Description                                                                        |
 | -------------------------- | ---------------------------------------------------------------------------------- |
 | `ZodDto(schema, options?)` | DTO class factory.                                                                 |
-| `toDto(schema, data, options?)`    | Validate + return result. Schema is any DTO class or `z.ZodType` (e.g. `z.array(Dto)`, `z.union([...])`). Throws `ZodDtoValidationError`. |
+| `toDto(schema, data, options?)`    | Validate + return result. Schema is any DTO class or Zod schema (e.g. `z.array(Dto)`, `z.union([...])`). Throws `ZodDtoValidationError`. |
 | `toDto.async(schema, data, options?)` | Async variant — uses `safeParseAsync` so schemas with `async .refine` / async transforms parse cleanly. Returns `Promise<result>`; same throw contract on failure. |
 | `toDto.with(fn \| options)` | Returns a `toDto` with a preset preprocessor. Chained `.with()` composes (left-to-right). The returned function exposes the same `.async()` variant. |
 | `ZodDtoValidationError`    | `{ issues: string[] }` thrown by `toDto`.                                          |
-| `formatZodIssues(issues)`  | Format `z.core.$ZodIssue[]` into `path: message` strings.                          |
+| `formatZodIssues(issues, options?)` | Format `z.core.$ZodIssue[]` into `path: message` strings. `{ root: 'rows' }` prefixes every path (`rows[1].count: …`). |
 | `isZodDtoClass(value)`     | Type guard.                                                                        |
+| `AnyZodDtoClass<T>`        | Type: any DTO class (or subclass) whose instances are `T` — for helpers that take a DTO class and return its instance. |
 | `lazyDto<T>(thunk)`        | Self-referential `z.lazy` wrapper. `lazyDto<CategoryDto>(() => CategoryDto)` sidesteps TS's circular-base-class error so a DTO can reference itself in its own shape (`children: z.array(lazyDto<...>(...))`). |
 | `registerOnCreate(hook)`   | Register a callback fired for every DTO class created. Also fires retroactively for DTOs that existed before registration, so extension packages (Swagger etc.) work regardless of import order. |
 

@@ -197,4 +197,53 @@ describe('ZodDto', () => {
       });
     });
   });
+
+  describe('object config (loose / strict / catchall) carries into the instance type', () => {
+    it('loose: unknown keys are typed and kept; a subclass can declare fields', () => {
+      class MetricsDto extends ZodDto(z.looseObject({ ts: z.number() })) {
+        declare cpu?: number;
+      }
+      const dto = toDto(MetricsDto, { ts: 1, cpu: 0.5, mem: 'x' });
+      expect(dto).toBeInstanceOf(MetricsDto);
+      expect(dto.cpu).toBe(0.5);
+      const extra: unknown = dto['mem'];
+      expect(extra).toBe('x');
+    });
+
+    it('empty loose object', () => {
+      class FreeDto extends ZodDto(z.looseObject({})) {}
+      const dto: Record<string, unknown> = toDto(FreeDto, { a: 1 });
+      expect(dto).toEqual({ a: 1 });
+    });
+
+    it('catchall: extra keys are typed by the catchall schema', () => {
+      class CountersDto extends ZodDto(z.object({ total: z.number() }).catchall(z.number())) {}
+      const dto = toDto(CountersDto, { total: 2, a: 1, b: 1 });
+      const a: number = dto['a'];
+      expect(a).toBe(1);
+      expect(() => toDto(CountersDto, { total: 2, a: 'x' })).toThrow();
+    });
+
+    it('strict: no index signature', () => {
+      class StrictDto extends ZodDto(z.strictObject({ a: z.number() })) {}
+      const dto = toDto(StrictDto, { a: 1 });
+      // @ts-expect-error — strict object has no index signature
+      void dto['b'];
+      expect(() => toDto(StrictDto, { a: 1, b: 2 })).toThrow();
+    });
+
+    it('config survives extend / pick / omit', () => {
+      class LooseDto extends ZodDto(z.looseObject({ a: z.number(), b: z.number() })) {}
+      const extended = toDto(LooseDto.extend({ c: z.number() }), { a: 1, b: 2, c: 3, d: 4 });
+      const picked = toDto(LooseDto.pick({ a: true }), { a: 1, d: 4 });
+      const omitted = toDto(LooseDto.omit({ b: true }), { a: 1, d: 4 });
+      const unknowns: unknown[] = [extended['d'], picked['d'], omitted['d']];
+      expect(unknowns).toEqual([4, 4, 4]);
+    });
+
+    it('options.out is typed with the config', () => {
+      class OutDto extends ZodDto(z.looseObject({ a: z.number() }), { out: ({ a, ...rest }) => ({ a: a * 2, extra: Object.keys(rest) }) }) {}
+      expect(JSON.parse(JSON.stringify(toDto(OutDto, { a: 1, b: 2 })))).toEqual({ a: 2, extra: ['b'] });
+    });
+  });
 });

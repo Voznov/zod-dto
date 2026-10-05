@@ -99,6 +99,8 @@ Importing this package side-effect-registers an `onCreate` hook that decorates e
 
 Supported shapes: scalars, objects (nested), arrays, tuples, records, enums, literals, unions (including discriminated), intersections, optional/nullable/default wrappers, and nested DTO references (via `oneOf` + `ApiExtraModels`).
 
+Constraints carry over: `minLength` / `maxLength`, `minimum` / `maximum`, `minItems` / `maxItems` (`.min()` / `.max()` / `.length()` / `.nonempty()` on arrays), `format` for string formats, and `pattern` for `.regex()` / `.startsWith()` / `.endsWith()` / `.includes()` / `.lowercase()` / `.uppercase()` — several patterns on one string become an `allOf` of patterns. A format's built-in regex (`z.email()`, `z.uuid()`, …) isn't repeated as a `pattern`: `format` already says it. A loose object (`z.looseObject`, `.loose()`) gets `additionalProperties: true`; an object with no fields or no required fields gets no empty `properties` / `required`.
+
 `z.discriminatedUnion(key, [...])` of DTO classes emits a proper OpenAPI `discriminator: { propertyName, mapping }` alongside `oneOf`, so codegen tools (`openapi-typescript`, `openapi-generator`) generate tagged unions instead of structural ones. Falls back to plain `oneOf` if any variant can't be mapped (non-DTO class or non-literal discriminator field).
 
 `.default(value)` is forwarded to the OpenAPI `default` keyword.
@@ -127,20 +129,20 @@ Both forms parse identically, but only the second one keeps the spec DRY — `$r
 
 ### Metadata on a DTO-typed field
 
-`.describe()` / `.meta()` called directly on a DTO class clone it as a plain `ZodObject`: the field loses the DTO identity — the spec inlines the shape instead of a `$ref`, and parsing no longer hydrates an instance (so `out` doesn't fire either). Put the metadata on a wrapper instead; wrappers keep the class, and the metadata lands next to the `$ref`:
+`.describe()` / `.meta()` called directly on a DTO class put the metadata on a `z.lazy` wrapper around the class: the field keeps its `$ref`, the metadata lands next to it, and parsing still hydrates an instance (so `out` fires too). Metadata on any other wrapper works the same way:
 
 ```ts
 class GameDto extends ZodDto(
   z.object({
-    // ❌ Inline shape, plain object at runtime.
-    legacy: TableSettingsDto.meta({ deprecated: true }),
-    // ✅ `{ oneOf: [{ $ref: '#/components/schemas/TableSettingsDto' }], deprecated: true }`, instance at runtime.
-    settings: z.lazy(() => TableSettingsDto).meta({ deprecated: true }),
-    // ✅ An optional field already has a wrapper to carry it.
+    // `{ oneOf: [{ $ref: '#/components/schemas/TableSettingsDto' }], deprecated: true }`, instance at runtime.
+    settings: TableSettingsDto.meta({ deprecated: true }),
+    // `{ oneOf: [{ $ref: ... }], description: 'Overrides for this game' }`, not required.
     extra: TableSettingsDto.optional().describe('Overrides for this game'),
   }),
 ) {}
 ```
+
+The wrapper is a field schema, not a class: `extends TableSettingsDto.describe(...)` won't compile.
 
 ### Recursive schemas (`z.lazy` / `lazyDto`)
 

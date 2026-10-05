@@ -16,13 +16,10 @@ const schemaObjectToApiPropertyOptions = (so: SchemaObject, selfRequired: boolea
 
   // Inline object schema: NestJS Swagger keeps `required: string[]` (inner) separate from
   // `selfRequired: boolean` (parent-required flag) — using one key for both squashes the array.
+  // Cast: the `type: 'object'` variants of `ApiPropertyOptions` demand `properties` or `additionalProperties`,
+  // a free-form object has neither; NestJS passes the options through as is.
   if (so.type === 'object') {
-    return {
-      ...so,
-      type: 'object',
-      properties: (so.properties ?? {}) as NonNullable<Extract<ApiPropertyOptions, { type?: 'object' }>['properties']>,
-      selfRequired,
-    };
+    return { ...so, type: 'object', selfRequired } as ApiPropertyOptions;
   }
 
   // Scalars / arrays — `required: boolean` is the only meaning, no inner-array conflict.
@@ -50,6 +47,10 @@ const defaultValueCache = new WeakMap<z.ZodDefault, unknown>();
 // `z.lazy(() => self)` is the only way to introduce a real cycle in a Zod schema graph.
 // Track each ZodLazy currently being walked so we can break re-entry without overflowing.
 const lazyInProgress = new Set<z.ZodLazy>();
+
+// String checks that only constrain the value by a regex (`.regex()`, `.startsWith()`, `.lowercase()`, …) —
+// emitted as `pattern`. Every other `string_format` is a real format (`email`, `uuid`, …) — emitted as `format`.
+const PATTERN_CHECK_FORMATS = new Set(['regex', 'starts_with', 'ends_with', 'includes', 'lowercase', 'uppercase']);
 
 export const applySwaggerDecorators = (schema: z.core.$ZodType): { so: SchemaObject; selfRequired: boolean; innerSchemas: Set<ZodDtoClass> } => {
   const result = applyDecoratorsImpl(schema);
@@ -94,7 +95,15 @@ const applyDecoratorsImpl = (schema: z.core.$ZodType): { so: SchemaObject; selfR
       return { so: { oneOf: refs(schema) }, selfRequired: true, innerSchemas: new Set([schema]) };
     }
 
-    return { so: { type: 'object', properties: mapValues(properties, unwrapSimpleOneOf), required }, selfRequired: true, innerSchemas };
+    const so: SchemaObject = { type: 'object' };
+    if (Object.keys(properties).length > 0) so.properties = mapValues(properties, unwrapSimpleOneOf);
+    // OpenAPI 3.0 requires a non-empty `required` array.
+    if (required.length > 0) so.required = required;
+    // `z.looseObject` / `.loose()` (catchall `unknown`), or the equivalent `.catchall(z.any())`.
+    const { catchall } = schema._zod.def;
+    if (catchall instanceof z.ZodUnknown || catchall instanceof z.ZodAny) so.additionalProperties = true;
+
+    return { so, selfRequired: true, innerSchemas };
   }
 
   if (schema instanceof z.ZodRecord) {
@@ -165,12 +174,18 @@ const applyDecoratorsImpl = (schema: z.core.$ZodType): { so: SchemaObject; selfR
 
   if (schema instanceof z.ZodArray) {
     const element = schema.unwrap();
-    const { so, selfRequired: selfRequiredElement, innerSchemas } = applySwaggerDecorators(element);
+    const { so: itemSo, selfRequired: selfRequiredElement, innerSchemas } = applySwaggerDecorators(element);
     if (!selfRequiredElement) {
       throw new Error('Not required array item is not supported in Swagger. Use nullable instead.');
     }
 
-    return { so: { type: 'array', items: unwrapSimpleOneOf(so) }, selfRequired: true, innerSchemas };
+    // `.min()` / `.max()` / `.length()` / `.nonempty()` all land in the bag.
+    const so: SchemaObject = { type: 'array', items: unwrapSimpleOneOf(itemSo) };
+    const { minimum, maximum } = schema._zod.bag;
+    if (typeof minimum === 'number') so.minItems = minimum;
+    if (typeof maximum === 'number') so.maxItems = maximum;
+
+    return { so, selfRequired: true, innerSchemas };
   }
 
   if (schema instanceof z.ZodTuple) {
@@ -195,18 +210,24 @@ const applyDecoratorsImpl = (schema: z.core.$ZodType): { so: SchemaObject; selfR
     const so: SchemaObject = { type: 'string' };
     if (schema.minLength !== null) so.minLength = schema.minLength;
     if (schema.maxLength !== null) so.maxLength = schema.maxLength;
-    const fmt = schema.format;
-    if (fmt !== null) {
-      if (fmt === 'regex') {
-        // Grab the first regex pattern from the internal bag.
-        const patterns = schema._zod.bag.patterns;
-        const first = patterns ? [...patterns][0] : undefined;
-        if (first) so.pattern = first.source;
+    // Read the checks rather than `_zod.bag`: `.regex()` overwrites `bag.format` (`z.email().regex(...)` would
+    // lose `format: email`), and `bag.patterns` mixes a format's built-in regex — `format` already says it —
+    // with the patterns the user added. A `ZodStringFormat` (`z.email()`) is itself the first check.
+    const patterns: string[] = [];
+    for (const check of [schema, ...(schema._zod.def.checks ?? [])]) {
+      const { check: kind, format, pattern } = check._zod.def as { check?: string; format?: string; pattern?: RegExp };
+      if (kind !== 'string_format' || format === undefined) continue;
+      if (PATTERN_CHECK_FORMATS.has(format)) {
+        if (pattern) patterns.push(pattern.source);
       } else {
         // Zod's `iso.datetime()` reports `format: 'datetime'`; OpenAPI/JSON Schema spell it `date-time`.
-        so.format = fmt === 'datetime' ? 'date-time' : fmt;
+        so.format = format === 'datetime' ? 'date-time' : format;
       }
     }
+    // Several patterns go into `allOf`, as `z.toJSONSchema()` does — each entry repeats `type`, since
+    // `@nestjs/swagger` drops a property's top-level `type` next to `allOf`.
+    if (patterns.length === 1) so.pattern = patterns[0];
+    if (patterns.length > 1) so.allOf = patterns.map((pattern) => ({ type: 'string', pattern }));
 
     return { so, selfRequired: true, innerSchemas: new Set() };
   }

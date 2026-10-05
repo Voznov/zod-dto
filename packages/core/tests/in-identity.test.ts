@@ -122,20 +122,43 @@ describe('Zod wrapper methods called on a DTO keep it hydrated', () => {
     expect(parsed.field).toBeInstanceOf(Child);
   });
 
-  // Documented recipe for field-level metadata: `.meta()`/`.describe()` on the DTO itself clone it
-  // as a plain ZodObject, a wrapper carrying the metadata keeps the class.
-  it('metadata via a wrapper keeps hydration; directly on the DTO it does not', () => {
-    const parsed = toDto(
-      z.object({
-        viaLazy: z.lazy(() => InnerDto).meta({ deprecated: true }),
-        viaOptional: InnerDto.optional().describe('optional DTO field'),
-        direct: InnerDto.meta({ deprecated: true }),
-      }),
-      { viaLazy: inner, viaOptional: inner, direct: inner },
-    );
-    expect(parsed.viaLazy).toBeInstanceOf(InnerDto);
-    expect(parsed.viaOptional).toBeInstanceOf(InnerDto);
-    expect(JSON.parse(JSON.stringify(parsed.viaLazy))).toEqual({ a: 1 });
-    expect(parsed.direct).not.toBeInstanceOf(InnerDto);
+  it.each([
+    ['meta', () => InnerDto.meta({ deprecated: true })],
+    ['describe', () => InnerDto.describe('inner DTO')],
+    ['meta on a wrapper', () => InnerDto.optional().describe('optional DTO field')],
+  ] as const)('%s() keeps hydration', (_, wrap) => {
+    const parsed = toDto(z.object({ field: wrap() }), { field: inner });
+    expect(parsed.field).toBeInstanceOf(InnerDto);
+    expect(JSON.parse(JSON.stringify(parsed.field))).toEqual({ a: 1 });
+  });
+
+  it('meta() / describe() on the DTO carry the metadata on a z.lazy wrapper', () => {
+    const withMeta = InnerDto.meta({ deprecated: true, title: 'Inner' });
+    expect(withMeta).toBeInstanceOf(z.ZodLazy);
+    expect(withMeta.meta()).toEqual({ deprecated: true, title: 'Inner' });
+    expect(InnerDto.describe('inner DTO').description).toBe('inner DTO');
+    // Chaining merges, as on any Zod schema.
+    expect(InnerDto.describe('inner DTO').meta({ deprecated: true }).meta()).toEqual({ description: 'inner DTO', deprecated: true });
+  });
+
+  it('meta() without arguments still reads the schema metadata', () => {
+    class TitledDto extends ZodDto(z.object({ a: z.number() }).meta({ title: 'Titled' })) {}
+    expect(TitledDto.meta()).toEqual({ title: 'Titled' });
+    expect(InnerDto.meta()).toBeUndefined();
+  });
+
+  it('subclass receiver: meta() / describe() hydrate into the subclass', () => {
+    class Child extends InnerDto {}
+    const parsed = toDto(z.object({ meta: Child.meta({ deprecated: true }), described: Child.describe('child') }), { meta: inner, described: inner });
+    expect(parsed.meta).toBeInstanceOf(Child);
+    expect(parsed.described).toBeInstanceOf(Child);
+  });
+
+  it('a described DTO works as a discriminatedUnion option', () => {
+    class CatDto extends ZodDto(z.object({ kind: z.literal('cat') })) {}
+    class DogDto extends ZodDto(z.object({ kind: z.literal('dog') })) {}
+    const Pet = z.discriminatedUnion('kind', [CatDto.describe('A cat'), DogDto.meta({ deprecated: true })]);
+    expect(toDto(Pet, { kind: 'cat' })).toBeInstanceOf(CatDto);
+    expect(toDto(Pet, { kind: 'dog' })).toBeInstanceOf(DogDto);
   });
 });

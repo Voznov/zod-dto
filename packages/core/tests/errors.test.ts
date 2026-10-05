@@ -51,6 +51,22 @@ describe('formatZodIssues', () => {
     const messages = formatZodIssues([{ code: 'custom', path: [1, 'id'], message: 'Invalid UUID' } as unknown as z.core.$ZodIssue]);
     expect(messages[0]).toBe('[1].id: Invalid UUID');
   });
+
+  describe('root option', () => {
+    const issue = (path: (string | number)[]) => ({ code: 'custom', path, message: 'bad' }) as unknown as z.core.$ZodIssue;
+
+    it('prefixes index, key and empty paths', () => {
+      expect(formatZodIssues([issue([1, 'count']), issue(['count']), issue([])], { root: 'rows' })).toEqual(['rows[1].count: bad', 'rows.count: bad', 'rows: bad']);
+    });
+
+    it('takes a composite root as is', () => {
+      expect(formatZodIssues([issue(['count'])], { root: 'rows[2]' })).toEqual(['rows[2].count: bad']);
+    });
+
+    it('empty root is the same as none', () => {
+      expect(formatZodIssues([issue(['count']), issue([])], { root: '' })).toEqual(['count: bad', 'bad']);
+    });
+  });
 });
 
 describe('toDto path prefixing', () => {

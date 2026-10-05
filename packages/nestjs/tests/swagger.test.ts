@@ -68,6 +68,44 @@ describe('applySwaggerDecorators', () => {
     });
   });
 
+  describe('string patterns', () => {
+    it('single regex → pattern', () => {
+      expect(applySwaggerDecorators(z.string().regex(/^a+$/)).so).toEqual({ type: 'string', pattern: '^a+$' });
+    });
+
+    it('several regexes → allOf of patterns, type repeated in each entry', () => {
+      expect(applySwaggerDecorators(z.string().min(3).regex(/^a/).regex(/b$/)).so).toEqual({
+        type: 'string',
+        minLength: 3,
+        allOf: [
+          { type: 'string', pattern: '^a' },
+          { type: 'string', pattern: 'b$' },
+        ],
+      });
+    });
+
+    it('startsWith / endsWith / includes / lowercase emit their patterns, not a format', () => {
+      expect(applySwaggerDecorators(z.string().startsWith('x')).so).toEqual({ type: 'string', pattern: '^x.*' });
+      expect(applySwaggerDecorators(z.string().lowercase()).so).toEqual({ type: 'string', pattern: '^[^A-Z]*$' });
+      expect(applySwaggerDecorators(z.string().endsWith('y').includes('z')).so).toEqual({
+        type: 'string',
+        allOf: [
+          { type: 'string', pattern: '.*y$' },
+          { type: 'string', pattern: 'z' },
+        ],
+      });
+    });
+
+    it("a format's built-in regex is not emitted — `format` says it", () => {
+      expect(applySwaggerDecorators(z.email()).so).toEqual({ type: 'string', format: 'email' });
+      expect(applySwaggerDecorators(z.string().email()).so).toEqual({ type: 'string', format: 'email' });
+    });
+
+    it('a format with a user regex keeps the format', () => {
+      expect(applySwaggerDecorators(z.email().regex(/@corp\.com$/)).so).toEqual({ type: 'string', format: 'email', pattern: '@corp\\.com$' });
+    });
+  });
+
   describe('enums & literals', () => {
     it('enum', () => {
       const { so } = applySwaggerDecorators(z.enum(['A', 'B', 'C']));
@@ -99,6 +137,45 @@ describe('applySwaggerDecorators', () => {
       const { so } = applySwaggerDecorators(z.record(z.string(), z.number()));
       expect(so).toEqual({ type: 'object', additionalProperties: { type: 'number' } });
     });
+
+    it('empty object has no empty properties / required', () => {
+      expect(applySwaggerDecorators(z.object({})).so).toEqual({ type: 'object' });
+    });
+
+    it('all-optional object has no empty required', () => {
+      expect(applySwaggerDecorators(z.object({ a: z.string().optional() })).so).toEqual({ type: 'object', properties: { a: { type: 'string' } } });
+    });
+
+    it('loose object → additionalProperties: true', () => {
+      expect(applySwaggerDecorators(z.looseObject({})).so).toEqual({ type: 'object', additionalProperties: true });
+      expect(applySwaggerDecorators(z.object({ a: z.string() }).loose()).so).toEqual({
+        type: 'object',
+        properties: { a: { type: 'string' } },
+        required: ['a'],
+        additionalProperties: true,
+      });
+      expect(applySwaggerDecorators(z.object({}).catchall(z.any())).so).toEqual({ type: 'object', additionalProperties: true });
+    });
+
+    it('strict object and typed catchall are left as is', () => {
+      expect(applySwaggerDecorators(z.strictObject({})).so).toEqual({ type: 'object' });
+      expect(applySwaggerDecorators(z.object({}).catchall(z.number())).so).toEqual({ type: 'object' });
+    });
+
+    it('free-form object / record DTO fields: no empty properties / required in @ApiProperty', () => {
+      class HolderDto extends ZodDto(
+        z.object({
+          metadata: z.looseObject({}),
+          settings: z.object({}),
+          stats: z.record(z.string(), z.number()),
+        }),
+      ) {}
+      applySwaggerDecorators(HolderDto);
+      const meta = (key: string) => Reflect.getMetadata('swagger/apiModelProperties', HolderDto.prototype, key) as Record<string, unknown>;
+      expect(meta('metadata')).toEqual({ type: 'object', additionalProperties: true, selfRequired: true, isArray: false });
+      expect(meta('settings')).toEqual({ type: 'object', selfRequired: true, isArray: false });
+      expect(meta('stats')).toEqual({ type: 'object', additionalProperties: { type: 'number' }, selfRequired: true, isArray: false });
+    });
   });
 
   describe('arrays & tuples', () => {
@@ -111,6 +188,25 @@ describe('applySwaggerDecorators', () => {
       const { so } = applySwaggerDecorators(z.array(z.object({ id: z.number() })));
       expect(so.type).toBe('array');
       expect(so.items).toMatchObject({ type: 'object' });
+    });
+
+    it('min / max / length / nonempty → minItems / maxItems', () => {
+      const items = { type: 'string' };
+      expect(applySwaggerDecorators(z.array(z.string()).min(2).max(5)).so).toEqual({ type: 'array', items, minItems: 2, maxItems: 5 });
+      expect(applySwaggerDecorators(z.array(z.string()).length(3)).so).toEqual({ type: 'array', items, minItems: 3, maxItems: 3 });
+      expect(applySwaggerDecorators(z.array(z.string()).nonempty()).so).toEqual({ type: 'array', items, minItems: 1 });
+      expect(applySwaggerDecorators(z.string().array().max(4)).so).toEqual({ type: 'array', items, maxItems: 4 });
+    });
+
+    it('array length constraints land in @ApiProperty of a DTO field', () => {
+      class PlayerDto extends ZodDto(z.object({ id: z.int() })) {}
+      class DealDto extends ZodDto(z.object({ players: z.array(PlayerDto).min(2) })) {}
+      applySwaggerDecorators(DealDto);
+      expect(Reflect.getMetadata('swagger/apiModelProperties', DealDto.prototype, 'players')).toMatchObject({
+        type: 'array',
+        items: { $ref: getSchemaPath(PlayerDto) },
+        minItems: 2,
+      });
     });
 
     it('tuple of same types', () => {
@@ -186,6 +282,26 @@ describe('applySwaggerDecorators', () => {
       const ref = [{ $ref: getSchemaPath(SettingsDto) }];
       expect(Reflect.getMetadata('swagger/apiModelProperties', HolderDto.prototype, 'legacy')).toMatchObject({ oneOf: ref, deprecated: true, required: true });
       expect(Reflect.getMetadata('swagger/apiModelProperties', HolderDto.prototype, 'extra')).toMatchObject({ oneOf: ref, description: 'Overrides', required: false });
+    });
+
+    it('meta() / describe() directly on a DTO keep the $ref and add the metadata next to it', () => {
+      class SettingsDto extends ZodDto(z.object({ seats: z.int() })) {}
+      class HolderDto extends ZodDto(
+        z.object({
+          legacy: SettingsDto.meta({ deprecated: true }),
+          described: SettingsDto.describe('Table settings'),
+          nullable: SettingsDto.describe('Maybe settings').nullable(),
+          list: z.array(SettingsDto.describe('One seat map')),
+        }),
+      ) {}
+      applySwaggerDecorators(HolderDto);
+
+      const ref = [{ $ref: getSchemaPath(SettingsDto) }];
+      const meta = (key: string) => Reflect.getMetadata('swagger/apiModelProperties', HolderDto.prototype, key) as Record<string, unknown>;
+      expect(meta('legacy')).toMatchObject({ oneOf: ref, deprecated: true, required: true });
+      expect(meta('described')).toMatchObject({ oneOf: ref, description: 'Table settings', required: true });
+      expect(meta('nullable')).toMatchObject({ oneOf: ref, description: 'Maybe settings', nullable: true });
+      expect(meta('list')).toMatchObject({ type: 'array', items: { oneOf: ref, description: 'One seat map' } });
     });
   });
 
@@ -356,13 +472,12 @@ describe('applySwaggerDecorators', () => {
       expect(innerSchemas.has(OuterDto)).toBe(true);
     });
 
-    // `.describe()` on a DTO clones the schema and loses the DTO identity, so the walker emits an
-    // inline-object shape instead of a `$ref`. The shape must still carry the inner `required: string[]`.
+    // A non-DTO object field is emitted inline. The shape must still carry the inner `required: string[]`.
     // NestJS Swagger uses `selfRequired: boolean` as a separate parent-required marker — using
     // `required` for both squashes the array.
     it('inline-object emit preserves inner required[] and tracks parent-required via selfRequired', () => {
-      class InnerDto extends ZodDto(z.object({ id: z.uuid(), note: z.string().optional() })) {}
-      class WrapperDto extends ZodDto(z.object({ desc: InnerDto.describe('with desc') })) {}
+      const inner = z.object({ id: z.uuid(), note: z.string().optional() });
+      class WrapperDto extends ZodDto(z.object({ desc: inner.describe('with desc') })) {}
 
       applySwaggerDecorators(WrapperDto);
 

@@ -5,5 +5,6 @@ export type { ToDto, ToDtoOptions } from './to-dto';
 export { lazyDto } from './lazy-dto';
 export { registerOnCreate } from './register-on-create';
 export { isZodDtoClass } from './base';
-export type { ZodDtoClass } from './base';
+export type { AnyZodDtoClass, ZodDtoClass } from './base';
 export { formatZodIssues, ZodDtoValidationError } from './errors';
+export type { FormatZodIssuesOptions } from './errors';
