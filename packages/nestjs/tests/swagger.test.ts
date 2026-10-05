@@ -198,6 +198,11 @@ describe('applySwaggerDecorators', () => {
       expect(applySwaggerDecorators(z.string().array().max(4)).so).toEqual({ type: 'array', items, maxItems: 4 });
     });
 
+    it('repeated bounds keep the strictest', () => {
+      expect(applySwaggerDecorators(z.array(z.string()).min(2).min(1).max(5).max(9)).so).toMatchObject({ minItems: 2, maxItems: 5 });
+      expect(applySwaggerDecorators(z.array(z.string()).nonempty().length(3)).so).toMatchObject({ minItems: 3, maxItems: 3 });
+    });
+
     it('array length constraints land in @ApiProperty of a DTO field', () => {
       class PlayerDto extends ZodDto(z.object({ id: z.int() })) {}
       class DealDto extends ZodDto(z.object({ players: z.array(PlayerDto).min(2) })) {}

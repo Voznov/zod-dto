@@ -179,11 +179,16 @@ const applyDecoratorsImpl = (schema: z.core.$ZodType): { so: SchemaObject; selfR
       throw new Error('Not required array item is not supported in Swagger. Use nullable instead.');
     }
 
-    // `.min()` / `.max()` / `.length()` / `.nonempty()` all land in the bag.
+    // Read `.min()` / `.max()` / `.length()` / `.nonempty()` from the checks, not `_zod.bag`: zod < 4.6 mirrors
+    // them into the bag, zod ≥ 4.6 doesn't. Repeated bounds keep the strictest, as the bag did.
     const so: SchemaObject = { type: 'array', items: unwrapSimpleOneOf(itemSo) };
-    const { minimum, maximum } = schema._zod.bag;
-    if (typeof minimum === 'number') so.minItems = minimum;
-    if (typeof maximum === 'number') so.maxItems = maximum;
+    for (const check of schema._zod.def.checks ?? []) {
+      const def = check._zod.def as { check: string; minimum?: number; maximum?: number; length?: number };
+      const minimum = def.check === 'min_length' ? def.minimum : def.check === 'length_equals' ? def.length : undefined;
+      const maximum = def.check === 'max_length' ? def.maximum : def.check === 'length_equals' ? def.length : undefined;
+      if (minimum !== undefined) so.minItems = Math.max(so.minItems ?? minimum, minimum);
+      if (maximum !== undefined) so.maxItems = Math.min(so.maxItems ?? maximum, maximum);
+    }
 
     return { so, selfRequired: true, innerSchemas };
   }
