@@ -107,9 +107,9 @@ const applyDecoratorsImpl = (schema: z.core.$ZodType): { so: SchemaObject; selfR
   }
 
   if (schema instanceof z.ZodRecord) {
-    const { so } = applySwaggerDecorators(schema._zod.def.valueType);
+    const { so, innerSchemas } = applySwaggerDecorators(schema._zod.def.valueType);
 
-    return leaf({ type: 'object', additionalProperties: unwrapSimpleOneOf(so) });
+    return { so: { type: 'object', additionalProperties: unwrapSimpleOneOf(so) }, selfRequired: true, innerSchemas };
   }
 
   // --- Wrappers (unwrap to inner type) ---
@@ -194,8 +194,10 @@ const applyDecoratorsImpl = (schema: z.core.$ZodType): { so: SchemaObject; selfR
   }
 
   if (schema instanceof z.ZodTuple) {
+    const innerSchemas = new Set<ZodDtoClass>();
     const itemSchemas = schema._zod.def.items.map((item) => {
-      const { so } = applySwaggerDecorators(item);
+      const { so, innerSchemas: innerSchemas_ } = applySwaggerDecorators(item);
+      innerSchemas_.forEach((innerSchema) => innerSchemas.add(innerSchema));
 
       return unwrapSimpleOneOf(so);
     });
@@ -204,7 +206,7 @@ const applyDecoratorsImpl = (schema: z.core.$ZodType): { so: SchemaObject; selfR
     const unique = [...new Map(itemSchemas.map((s) => [JSON.stringify(s), s])).values()];
     const items = unique.length === 1 ? unique[0] : { oneOf: unique };
 
-    return leaf({ type: 'array', items, minItems: itemSchemas.length, maxItems: itemSchemas.length });
+    return { so: { type: 'array', items, minItems: itemSchemas.length, maxItems: itemSchemas.length }, selfRequired: true, innerSchemas };
   }
 
   // --- Scalars ---

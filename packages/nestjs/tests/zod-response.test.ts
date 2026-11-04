@@ -286,6 +286,35 @@ describe('ZodResponse — schema variations', () => {
     expect(extras).toEqual(expect.arrayContaining([UserDto, ErrorDto]));
   });
 
+  it('z.record(key, DtoClass): object schema + DTO registered via ApiExtraModels', () => {
+    class C {
+      map(): Record<string, UserDto> {
+        return {} as never;
+      }
+    }
+    decorateAsResponse(C.prototype, 'map', Object, z.record(z.string(), UserDto));
+    const meta = Reflect.getMetadata(API_RESPONSE_KEY, C.prototype.map);
+    expect(meta['200'].schema).toMatchObject({ type: 'object' });
+
+    const extras: unknown[] | undefined = Reflect.getMetadata(API_EXTRA_MODELS_KEY, C);
+    expect(extras).toContain(UserDto);
+  });
+
+  it('z.tuple of DTOs: array schema + all DTOs registered via ApiExtraModels', () => {
+    class ErrorDto extends ZodDto(z.object({ code: z.string() })) {}
+    class C {
+      pair(): [UserDto, ErrorDto] {
+        return [] as never;
+      }
+    }
+    decorateAsResponse(C.prototype, 'pair', Array, z.tuple([UserDto, ErrorDto]));
+    const meta = Reflect.getMetadata(API_RESPONSE_KEY, C.prototype.pair);
+    expect(meta['200'].schema).toMatchObject({ type: 'array', minItems: 2, maxItems: 2 });
+
+    const extras: unknown[] | undefined = Reflect.getMetadata(API_EXTRA_MODELS_KEY, C);
+    expect(extras).toEqual(expect.arrayContaining([UserDto, ErrorDto]));
+  });
+
   it('primitive schema (z.string()): inline type, no ApiExtraModels', () => {
     class C {
       ping(): string {

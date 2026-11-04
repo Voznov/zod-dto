@@ -138,6 +138,18 @@ describe('applySwaggerDecorators', () => {
       expect(so).toEqual({ type: 'object', additionalProperties: { type: 'number' } });
     });
 
+    it('record of DTO: $ref in additionalProperties, DTO propagated to innerSchemas / ApiExtraModels of the parent DTO', () => {
+      class ItemDto extends ZodDto(z.object({ id: z.int() })) {}
+      class HolderDto extends ZodDto(z.object({ items: z.record(z.string(), ItemDto) })) {}
+
+      const { so, innerSchemas } = applySwaggerDecorators(z.record(z.string(), ItemDto));
+      expect(so).toEqual({ type: 'object', additionalProperties: { $ref: getSchemaPath(ItemDto) } });
+      expect([...innerSchemas]).toEqual([ItemDto]);
+
+      applySwaggerDecorators(HolderDto);
+      expect(Reflect.getMetadata('swagger/apiExtraModels', HolderDto)).toContain(ItemDto);
+    });
+
     it('empty object has no empty properties / required', () => {
       expect(applySwaggerDecorators(z.object({})).so).toEqual({ type: 'object' });
     });
@@ -227,6 +239,24 @@ describe('applySwaggerDecorators', () => {
         minItems: 2,
         maxItems: 2,
       });
+    });
+
+    it('tuple of DTOs: DTOs propagated to innerSchemas / ApiExtraModels of the parent DTO', () => {
+      class ItemDto extends ZodDto(z.object({ id: z.int() })) {}
+      class TagDto extends ZodDto(z.object({ name: z.string() })) {}
+      class PairDto extends ZodDto(z.object({ pair: z.tuple([ItemDto, TagDto]) })) {}
+
+      const { so, innerSchemas } = applySwaggerDecorators(z.tuple([ItemDto, TagDto]));
+      expect(so).toEqual({
+        type: 'array',
+        items: { oneOf: [{ $ref: getSchemaPath(ItemDto) }, { $ref: getSchemaPath(TagDto) }] },
+        minItems: 2,
+        maxItems: 2,
+      });
+      expect([...innerSchemas]).toEqual([ItemDto, TagDto]);
+
+      applySwaggerDecorators(PairDto);
+      expect(Reflect.getMetadata('swagger/apiExtraModels', PairDto)).toEqual(expect.arrayContaining([ItemDto, TagDto]));
     });
   });
 
