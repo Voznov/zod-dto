@@ -15,17 +15,17 @@ jobs:
       # the published package to this repo + workflow run).
       id-token: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       # pnpm version comes from `packageManager` in package.json
-      - uses: pnpm/action-setup@v4
+      - uses: pnpm/action-setup@v6
 
       # Node 24 LTS ships with npm 11.x, which has OIDC trusted-publishing support
       # (npm 10 from Node 22 lacks it, and `npm install -g npm@latest` breaks the
       # bundled install). pnpm doesn't support OIDC publishing yet (pnpm#10075), so
       # we pack with pnpm (for `workspace:^` → real version substitution) and
       # upload with npm — see the publish steps below.
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: 24
           cache: pnpm
@@ -66,6 +66,6 @@ jobs:
       # Generate a GitHub release page from the tag — body is the tag's commit message
       # (our `chore: release vX.Y.Z — ...` lines), so no separate changelog needed.
       - name: Create GitHub release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           generate_release_notes: true

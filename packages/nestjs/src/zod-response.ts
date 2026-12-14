@@ -119,7 +119,7 @@ const attachWriteHook = (res: ExpressLikeResponse | FastifyLikeResponse): Respon
     // with `json`. Anything else is parsed as `undefined`, which fails the spec and becomes a 500.
     if (send) {
       res.send = (body?: unknown) => {
-        const write = (value: unknown) => (typeof value === 'string' || Buffer.isBuffer(value) ? send(value) : json(value));
+        const write = (value: unknown) => (typeof value === 'string' || ArrayBuffer.isView(value) ? send(value) : json(value));
         if (body == null) return consume(undefined, write);
         if (typeof body !== 'string' || !box.entries?.length) return consume(body, write);
         const alt = body === 'true' ? true : body === 'false' ? false : /^-?(?:0|[1-9]\d*)(?:\.\d+)?$/.test(body) ? Number(body) : undefined;
