@@ -1,3 +1,4 @@
+export { Dto, StrictDto } from './dto';
 export { ZodDto } from './zod-dto';
 export type { ZodDtoOptions } from './zod-dto';
 export { toDto } from './to-dto';

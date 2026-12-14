@@ -1,9 +1,10 @@
 import 'reflect-metadata';
-import { type CallHandler, type ExecutionContext, HttpException, type NestInterceptor } from '@nestjs/common';
+import { AsyncLocalStorage } from 'node:async_hooks';
+import { type CallHandler, type ExecutionContext, HttpException, InternalServerErrorException, Logger, type NestInterceptor } from '@nestjs/common';
 import { type ApiOperationOptions } from '@nestjs/swagger';
 import { ZodDto, ZodDtoValidationError } from '@voznov/zod-dto';
 import { defer, firstValueFrom, from, lastValueFrom, of, throwError } from 'rxjs';
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { z } from 'zod';
 import { type ResponseSpec, ZodResponse, ZodResponseInterceptor } from '../src/zod-response';
 import { ZodDtoSerializationError } from '../src/zod-serialize';
@@ -27,13 +28,17 @@ const API_RESPONSE_KEY = 'swagger/apiResponse';
 const API_OPERATION_KEY = 'swagger/apiOperation';
 const API_EXTRA_MODELS_KEY = 'swagger/apiExtraModels';
 const INTERCEPTORS_KEY = '__interceptors__';
+const INTERNAL_ERROR_BODY = { statusCode: 500, message: 'Internal Server Error' };
 
-// `@ZodResponse` doesn't wrap the method — validation + response writing live in `ZodResponseInterceptor`.
-// To exercise runtime behavior in tests, fish out the interceptor instance from the method's metadata and
-// drive it directly with a mocked `ExecutionContext` / `CallHandler`. The mock `res.status(N).json(body)`
-// chain captures whatever the interceptor wrote; the Observable normally emits `EMPTY` (interceptor took over
-// rendering), but if there are no return-specs it passes the method's return through — `result` covers both
-// paths so tests don't need to know which one ran.
+beforeEach(() => {
+  vi.spyOn(Logger.prototype, 'error').mockImplementation(() => undefined);
+});
+afterEach(() => {
+  vi.restoreAllMocks();
+});
+
+// `@ZodResponse` doesn't wrap the method. The interceptor arms `res.json`, and Nest's `reply()` is what
+// calls it. This helper does that second step after the observable emits, so `result` is the parsed body.
 const invokeViaInterceptor = async <T extends object>(
   instance: T,
   method: keyof T & string,
@@ -64,13 +69,15 @@ const invokeViaInterceptor = async <T extends object>(
       }),
   };
 
+  const originalJson = mockRes.json;
   try {
-    const emitted: unknown = await firstValueFrom(interceptor.intercept(mockCtx, handler), { defaultValue: undefined });
+    const emitted: unknown = await firstValueFrom(interceptor.intercept(mockCtx, handler));
+    if (mockRes.json !== originalJson) await mockRes.json(emitted);
     const wroteBody = jsonMock.mock.calls.length > 0;
 
-    return { result: wroteBody ? jsonMock.mock.calls[0]?.[0] : emitted, status: statusMock.mock.calls[0]?.[0] };
+    return { result: wroteBody ? jsonMock.mock.calls.at(-1)?.[0] : emitted, status: statusMock.mock.calls.at(-1)?.[0] };
   } catch (error) {
-    return { result: undefined, error, status: statusMock.mock.calls[0]?.[0] };
+    return { result: undefined, error, status: statusMock.mock.calls.at(-1)?.[0] };
   }
 };
 
@@ -94,8 +101,10 @@ describe('ZodResponse — runtime serialization (via interceptor)', () => {
       }
     }
     decorateAsResponse(C.prototype, 'broken', UserDto, UserDto);
-    const { error } = await invokeViaInterceptor(new C(), 'broken');
-    expect(error).toBeInstanceOf(ZodDtoSerializationError);
+    const { result, status } = await invokeViaInterceptor(new C(), 'broken');
+    expect(status).toBe(500);
+    expect(result).toEqual(INTERNAL_ERROR_BODY);
+    expect(Logger.prototype.error).toHaveBeenCalled();
   });
 });
 
@@ -147,9 +156,11 @@ describe('ZodResponse — ApiResponse metadata (spec form)', () => {
       }
     }
     decorateAsResponse(C.prototype, 'get', UserDto, { schema: UserDto, errorClass: CustomError, observers: [(v) => seen.push(v)] });
-    const { error } = await invokeViaInterceptor(new C(), 'get');
-    expect(error).toBeInstanceOf(CustomError);
+    const { result, status } = await invokeViaInterceptor(new C(), 'get');
+    expect(status).toBe(500);
+    expect(result).toEqual(INTERNAL_ERROR_BODY);
     expect(seen).toHaveLength(0);
+    expect(vi.mocked(Logger.prototype.error).mock.calls.some(([message]) => String(message).includes('CustomError'))).toBe(true);
   });
 });
 
@@ -240,8 +251,9 @@ describe('ZodResponse — multi-response (array form)', () => {
       { schema: UserShapeDto, status: 200 },
       { schema: NotFoundDto, status: 404 },
     ]);
-    const { error } = await invokeViaInterceptor(new C(), 'get');
-    expect(error).toBeInstanceOf(ZodDtoSerializationError);
+    const { result, status } = await invokeViaInterceptor(new C(), 'get');
+    expect(status).toBe(500);
+    expect(result).toEqual(INTERNAL_ERROR_BODY);
   });
 
   it('rejects empty array argument with a readable error', () => {
@@ -388,7 +400,7 @@ describe('ZodResponse — status dispatch (via interceptor)', () => {
     expect(status).toBe(200);
   });
 
-  it('dispatches status for primitive returns too (no WeakMap object-key constraint)', async () => {
+  it('dispatches status for primitive returns too', async () => {
     class C {
       ping(): boolean {
         return true as never;
@@ -504,8 +516,9 @@ describe('ZodResponse — throws-marked spec (exception body validation via inte
       { schema: UserDto, status: 200 },
       { throws: NotFoundBody, status: 404 },
     ]);
-    const { error } = await invokeViaInterceptor(new C(), 'get');
-    expect(error).toBeInstanceOf(ZodDtoSerializationError);
+    const { result, status } = await invokeViaInterceptor(new C(), 'get');
+    expect(status).toBe(500);
+    expect(result).toEqual(INTERNAL_ERROR_BODY);
   });
 
   it('still emits ApiResponse metadata for throws-marked specs', () => {
@@ -525,9 +538,7 @@ describe('ZodResponse — throws-marked spec (exception body validation via inte
   });
 });
 
-// Helper for platform-write tests: drives a `ZodResponseInterceptor` against a custom response mock and
-// returns whichever write chain was actually invoked. The interceptor emits EMPTY after writing, so we
-// `lastValueFrom(..., { defaultValue: undefined })` to wait for completion without expecting a `next`.
+// Drives the interceptor, then the platform write (`json` or `send`) the same way Nest's `reply()` does.
 type PlatformProbe = { expressStatus?: number; expressBody?: unknown; fastifyCode?: number; fastifyBody?: unknown };
 const driveInterceptor = async <T extends object>(instance: T, method: keyof T & string, makeRes: () => unknown, ...args: unknown[]): Promise<unknown> => {
   const interceptors = (Reflect.getMetadata(INTERCEPTORS_KEY, (instance as Record<string, unknown>)[method] as object) as NestInterceptor[] | undefined) ?? [];
@@ -551,7 +562,10 @@ const driveInterceptor = async <T extends object>(instance: T, method: keyof T &
         }
       }),
   };
-  await lastValueFrom(interceptor.intercept(ctx, handler), { defaultValue: undefined });
+  const emitted = await lastValueFrom(interceptor.intercept(ctx, handler));
+  const writable = res as { json?: (body: unknown) => unknown; send?: (body: unknown) => unknown };
+  if (typeof writable.json === 'function') await writable.json(emitted);
+  else if (typeof writable.send === 'function') await writable.send(emitted);
 
   return res;
 };
@@ -626,6 +640,218 @@ describe('ZodResponse — platform-agnostic write (Express vs Fastify feature de
       }
     }
     decorateAsResponse(C.prototype, 'get', UserShape, UserShape);
-    await expect(driveInterceptor(new C(), 'get', () => ({}))).rejects.toThrow(/unsupported HTTP platform/);
+    await expect(driveInterceptor(new C(), 'get', () => ({}))).rejects.toBeInstanceOf(InternalServerErrorException);
+    expect(vi.mocked(Logger.prototype.error).mock.calls.some(([message]) => String(message).includes('unsupported HTTP platform'))).toBe(true);
+  });
+});
+
+describe('ZodResponse — write hook on the response', () => {
+  class UserShape extends ZodDto(z.object({ id: z.uuid(), name: z.string() })) {}
+  const id = '00000000-0000-4000-8000-000000000000';
+
+  const expressProbe = () => {
+    const probe: { status?: number; body?: unknown; sent?: unknown } = {};
+    const res = {
+      status(code: number) {
+        probe.status = code;
+
+        return res;
+      },
+      json(body: unknown) {
+        probe.body = body;
+
+        return res.send(JSON.stringify(body));
+      },
+      send(body: unknown) {
+        probe.sent = body;
+
+        return res;
+      },
+    };
+
+    return { probe, res };
+  };
+
+  const fastifyProbe = () => {
+    const probe: { status?: number; body?: unknown } = {};
+    const res = {
+      code(c: number) {
+        probe.status = c;
+
+        return res;
+      },
+      send(body: unknown) {
+        probe.body = body;
+
+        return res;
+      },
+    };
+
+    return { probe, res };
+  };
+
+  const run = async <T extends object>(instance: T, method: keyof T & string, res: object, ...args: unknown[]): Promise<unknown> => {
+    const interceptors = (Reflect.getMetadata(INTERCEPTORS_KEY, (instance as Record<string, unknown>)[method] as object) as NestInterceptor[] | undefined) ?? [];
+    const interceptor = interceptors.find((i) => i instanceof ZodResponseInterceptor);
+    if (!interceptor) throw new Error(`No ZodResponseInterceptor on ${method}`);
+    const ctx = { switchToHttp: () => ({ getResponse: () => res }) } as unknown as ExecutionContext;
+    const handler: CallHandler = {
+      handle: () =>
+        defer(() => {
+          try {
+            const v = ((instance as Record<string, (...a: unknown[]) => unknown>)[method] as (...a: unknown[]) => unknown).apply(instance, args);
+
+            return v instanceof Promise ? from(v) : of(v);
+          } catch (e) {
+            return throwError(() => e);
+          }
+        }),
+    };
+
+    return lastValueFrom(interceptor.intercept(ctx, handler));
+  };
+
+  it('parses on Express json after the default status, and leaves send to that json', async () => {
+    class C {
+      get(): UserShape {
+        return { id, name: 'A' } as never;
+      }
+    }
+    decorateAsResponse(C.prototype, 'get', UserShape, { schema: UserShape, status: 201 });
+    const { probe, res } = expressProbe();
+    const emitted = await run(new C(), 'get', res);
+    expect(probe.body).toBeUndefined();
+    res.status(200);
+    await res.json(emitted);
+    expect(probe.status).toBe(201);
+    expect(probe.body).toBeInstanceOf(UserShape);
+    expect(probe.sent).toBe(JSON.stringify({ id, name: 'A' }));
+  });
+
+  it('parses the body json receives, including one changed after the interceptor', async () => {
+    class C {
+      get(): UserShape {
+        return { id, name: 'A' } as never;
+      }
+    }
+    decorateAsResponse(C.prototype, 'get', UserShape, UserShape);
+    const { probe, res } = expressProbe();
+    const emitted = (await run(new C(), 'get', res)) as { name: string };
+    emitted.name = 'B';
+    await res.json(emitted);
+    expect(probe.body).toMatchObject({ name: 'B' });
+  });
+
+  it('writes 500 and logs when the body matches no return spec', async () => {
+    class C {
+      get(): UserShape {
+        return { id: 'bad', name: 'A' } as never;
+      }
+    }
+    decorateAsResponse(C.prototype, 'get', UserShape, UserShape);
+    const { probe, res } = expressProbe();
+    const emitted = await run(new C(), 'get', res);
+    await res.json(emitted);
+    expect(probe.status).toBe(500);
+    expect(probe.body).toEqual(INTERNAL_ERROR_BODY);
+    expect(Logger.prototype.error).toHaveBeenCalled();
+  });
+
+  it('parses on Fastify send and sets the spec status there', async () => {
+    class C {
+      get(): UserShape {
+        return { id, name: 'A' } as never;
+      }
+    }
+    decorateAsResponse(C.prototype, 'get', UserShape, { schema: UserShape, status: 202 });
+    const { probe, res } = fastifyProbe();
+    const emitted = await run(new C(), 'get', res);
+    res.code(200);
+    await res.send(emitted);
+    expect(probe.status).toBe(202);
+    expect(probe.body).toMatchObject({ id, name: 'A' });
+  });
+
+  it('does not pin a success contract when the method throws', async () => {
+    class NotFoundBody extends ZodDto(z.object({ kind: z.literal('missing') })) {}
+    class C {
+      get(): UserShape {
+        throw new HttpException({ kind: 'missing' }, 404);
+      }
+    }
+    decorateAsResponse(C.prototype, 'get', UserShape, [
+      { schema: UserShape, status: 200 },
+      { throws: NotFoundBody, status: 404 },
+    ]);
+    const { probe, res } = expressProbe();
+    await expect(run(new C(), 'get', res)).rejects.toBeInstanceOf(HttpException);
+    await res.json({ kind: 'missing' });
+    expect(probe.body).toEqual({ kind: 'missing' });
+  });
+
+  it('runs in outside a json wrapper installed first, and out inside it', async () => {
+    const responseView = new AsyncLocalStorage<true>();
+    let duringIn: boolean | undefined;
+    let duringOut: boolean | undefined;
+    class Profile extends ZodDto(z.object({ name: z.string() }), {
+      in: (data) => {
+        duringIn = responseView.getStore() === true;
+
+        return data;
+      },
+      out: (parsed) => {
+        duringOut = responseView.getStore() === true;
+
+        return parsed;
+      },
+    }) {}
+    class C {
+      get(): Profile {
+        return { name: 'Ada' } as never;
+      }
+    }
+    decorateAsResponse(C.prototype, 'get', Profile, Profile);
+    const { res } = expressProbe();
+    const json = res.json.bind(res);
+    res.json = (body) => responseView.run(true, () => json(body));
+    const emitted = await run(new C(), 'get', res);
+    await res.json(emitted);
+    expect(duringIn).toBe(false);
+    expect(duringOut).toBe(true);
+  });
+
+  it('reads a boolean back from the string Express sends and writes it with json', async () => {
+    class C {
+      ping(): boolean {
+        return true as never;
+      }
+    }
+    decorateAsResponse(C.prototype, 'ping', Boolean, { schema: z.boolean(), status: 202 });
+    const { probe, res } = expressProbe();
+    await run(new C(), 'ping', res);
+    res.status(200);
+    await res.send(String(true));
+    expect(probe.status).toBe(202);
+    expect(probe.body).toBe(true);
+  });
+
+  it('answers 500 when Express send gets null or a string that is not a primitive', async () => {
+    class C {
+      ping(): string {
+        return 'hello' as never;
+      }
+    }
+    decorateAsResponse(C.prototype, 'ping', String, z.string());
+    const text = expressProbe();
+    await run(new C(), 'ping', text.res);
+    await text.res.send('hello');
+    expect(text.probe.status).toBe(500);
+    expect(text.probe.body).toEqual(INTERNAL_ERROR_BODY);
+
+    const empty = expressProbe();
+    await run(new C(), 'ping', empty.res);
+    await empty.res.send(null);
+    expect(empty.probe.status).toBe(500);
+    expect(empty.probe.body).toEqual(INTERNAL_ERROR_BODY);
   });
 });

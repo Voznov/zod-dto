@@ -2,26 +2,10 @@ import { type CallHandler, type ExecutionContext, Injectable, Logger, type NestI
 import { type Observable, tap } from 'rxjs';
 
 /**
- * Demonstrates how to compose `@ZodResponse` with observability interceptors.
- *
- * `@ZodResponse` is a *terminal* response contract — after a successful parse it writes the body via the
- * platform's native chain (Express `res.status().json()` or Fastify `reply.code().send()`) and emits `EMPTY`
- * so NestJS's default `applicationRef.reply()` doesn't run a second `res.status(verbDefault)` over the
- * dispatched status. That means anything *transforming* the body (envelope wrappers, msgpack renderers, ...)
- * sitting outside `@ZodResponse` is bypassed by design.
- *
- * Observability — latency, request counters, traces — is different: it doesn't need to see a `next` value,
- * only the completion of the inner Observable. `EMPTY` completes cleanly through `.pipe(...)`, so
- * `tap({ complete })` (and `finalize`) fire normally. Hook completion, not next, and observability composes.
- *
- * Wire up as a class- or global-level interceptor:
- * ```ts
- * @UseInterceptors(LatencyInterceptor)
- * @Controller('notes')
- * export class NotesController {}
- *
- * // or app.useGlobalInterceptors(new LatencyInterceptor());
- * ```
+ * Logs handler latency from Observable completion. `@ZodResponse` passes the return value through and
+ * parses it when Nest writes the body, so `complete` fires before that write.
+ * A handler or throws-spec failure arrives as `error`. A response body that matches no spec is logged and
+ * written as 500 by the response hook, after this callback has already logged completion.
  */
 @Injectable()
 export class LatencyInterceptor implements NestInterceptor {
@@ -33,9 +17,6 @@ export class LatencyInterceptor implements NestInterceptor {
 
     return next.handle().pipe(
       tap({
-        // Fires on Observable completion — `@ZodResponse`'s `EMPTY` propagates through here just fine.
-        // `next` would never fire for `@ZodResponse`-decorated routes (the interceptor took over the write
-        // and emitted `EMPTY`), but `complete` always does, regardless of whether a value was emitted.
         complete: () => {
           const ms = Number(process.hrtime.bigint() - start) / 1_000_000;
           this.logger.log(`${req.method} ${req.url} → ${ms.toFixed(1)} ms`);

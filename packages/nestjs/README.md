@@ -27,17 +27,15 @@ app.useGlobalPipes(new ZodValidationPipe());
 
 ```ts
 import { Body, Controller, Get, Param, Post, Query } from '@nestjs/common';
-import { ZodDto } from '@voznov/zod-dto';
+import { Dto } from '@voznov/zod-dto';
 import { z } from 'zod';
 
-class CreateUserDto extends ZodDto(z.object({ name: z.string(), email: z.email() })) {}
-class UserIdParam extends ZodDto(z.object({ id: z.uuid() })) {}
-class ListUsersQuery extends ZodDto(
-  z.object({
-    page: z.coerce.number().int().min(1).default(1),
-    limit: z.coerce.number().int().min(1).max(100).default(20),
-  }),
-) {}
+class CreateUserDto extends Dto({ name: z.string(), email: z.email() }) {}
+class UserIdParam extends Dto({ id: z.uuid() }) {}
+class ListUsersQuery extends Dto({
+  page: z.coerce.number().int().min(1).default(1),
+  limit: z.coerce.number().int().min(1).max(100).default(20),
+}) {}
 
 @Controller('users')
 export class UsersController {
@@ -113,16 +111,47 @@ Constraints carry over: `minLength` / `maxLength`, `minimum` / `maximum`, `minIt
 
 `.refine(...)` validators run at runtime (in `ZodValidationPipe` for requests, in `@ZodSerialize` / `@ZodResponse` for responses) but are **not** reflected in the spec — JSON Schema can't express custom predicates, and a single `description` for a chain of refines (`.refine(...).refine(...).refine(...)`) would be ambiguous. Put human-readable docs in `.describe(...)` instead.
 
-> ⚠️ **`in` / `out` hooks are runtime-only.** The walker only reads the schema's structure, not the options passed to `ZodDto(schema, { in, out })`. A `out: ({ password, ...rest }) => rest` correctly strips `password` from the response _body_, but the OpenAPI schema still lists `password` as a property — the spec lies about a field that runtime drops. Same for `in`: snake_case→camelCase aliases applied via `in` are invisible in the spec, so docs show only the camelCase shape. If spec-correctness matters, either omit the field from the schema itself (`schema.omit({ password: true })`) or maintain a separate response DTO.
+> ⚠️ **`in` / `out` hooks are runtime-only.** The walker only reads the schema's structure, not the options passed to `Dto(shape, { in, out })`. A `out: ({ password, ...rest }) => rest` strips `password` from every `JSON.stringify` of the instance, while the OpenAPI schema still lists `password`. Same for `in`: a snake_case key lifted onto its camelCase field is invisible in the spec, so docs show only the camelCase shape. If spec-correctness matters, either omit the field from the schema itself (`schema.omit({ password: true })`) or maintain a separate response DTO.
+
+### Response-only `out`
+
+`out` becomes `toJSON`, so a bare callback runs for every `JSON.stringify` — the HTTP response, a DB write, a Kafka event. Hide a field on the response alone by keeping the callback behind an `AsyncLocalStorage`. The interceptor turns the store on as the value passes through, and Nest's write sees it. An empty store returns the value unchanged, so a stringify in the handler keeps the field. `currentUserId` is the caller, not a field of the DTO. The spec still lists `note`.
+
+```ts
+import { AsyncLocalStorage } from 'node:async_hooks';
+import { type CallHandler, type ExecutionContext, Injectable, type NestInterceptor } from '@nestjs/common';
+import { type Observable, tap } from 'rxjs';
+
+const responseView = new AsyncLocalStorage<true>();
+
+class ProfileDto extends Dto(
+  { userId: z.string(), note: z.string().optional() },
+  {
+    out: (profile) =>
+      !responseView.getStore() || profile.userId === currentUserId() ? profile : { ...profile, note: 'hidden note' },
+  },
+) {}
+
+// After the handler, before Nest writes. `enterWith` stays for that write: the parse and `JSON.stringify`
+// (`out`) see the store. A `JSON.stringify` in the handler does not.
+@Injectable()
+class ResponseViewInterceptor implements NestInterceptor {
+  intercept(_ctx: ExecutionContext, next: CallHandler): Observable<unknown> {
+    return next.handle().pipe(tap(() => responseView.enterWith(true)));
+  }
+}
+```
+
+`JSON.stringify(profile)` in the handler still contains `note`.
 
 ### Reference nested DTOs by class, not by raw schema
 
 ```ts
 // ❌ Inlines NoteDto's full shape into items[]; codegen produces two separate types for the same data.
-class PaginatedNotes extends ZodDto(z.object({ items: z.array(noteSchema) })) {}
+class PaginatedNotes extends Dto({ items: z.array(noteSchema) }) {}
 
 // ✅ Emits `items: { type: 'array', items: { $ref: '#/components/schemas/NoteDto' } }`.
-class PaginatedNotes extends ZodDto(z.object({ items: z.array(NoteDto) })) {}
+class PaginatedNotes extends Dto({ items: z.array(NoteDto) }) {}
 ```
 
 Both forms parse identically, but only the second one keeps the spec DRY — `$ref` instead of an inlined copy. Use the DTO class itself in nested positions whenever you have one.
@@ -132,14 +161,12 @@ Both forms parse identically, but only the second one keeps the spec DRY — `$r
 `.describe()` / `.meta()` called directly on a DTO class put the metadata on a `z.lazy` wrapper around the class: the field keeps its `$ref`, the metadata lands next to it, and parsing still hydrates an instance (so `out` fires too). Metadata on any other wrapper works the same way:
 
 ```ts
-class GameDto extends ZodDto(
-  z.object({
-    // `{ oneOf: [{ $ref: '#/components/schemas/TableSettingsDto' }], deprecated: true }`, instance at runtime.
-    settings: TableSettingsDto.meta({ deprecated: true }),
-    // `{ oneOf: [{ $ref: ... }], description: 'Overrides for this game' }`, not required.
-    extra: TableSettingsDto.optional().describe('Overrides for this game'),
-  }),
-) {}
+class GameDto extends Dto({
+  // `{ oneOf: [{ $ref: '#/components/schemas/TableSettingsDto' }], deprecated: true }`, instance at runtime.
+  settings: TableSettingsDto.meta({ deprecated: true }),
+  // `{ oneOf: [{ $ref: ... }], description: 'Overrides for this game' }`, not required.
+  extra: TableSettingsDto.optional().describe('Overrides for this game'),
+}) {}
 ```
 
 The wrapper is a field schema, not a class: `extends TableSettingsDto.describe(...)` won't compile.
@@ -149,21 +176,26 @@ The wrapper is a field schema, not a class: `extends TableSettingsDto.describe(.
 For self-referential shapes (comment trees, file trees, ...) wrap the recursion in a DTO and reference it back via `lazyDto` — the Swagger walker emits a proper `$ref` at the cycle, and `lazyDto` keeps TypeScript from tripping over the circular self-reference:
 
 ```ts
-import { lazyDto, ZodDto } from '@voznov/zod-dto';
+import { Dto, lazyDto } from '@voznov/zod-dto';
 
-class CategoryDto extends ZodDto(
-  z.object({
-    name: z.string(),
-    children: z.array(lazyDto<CategoryDto>(() => CategoryDto)),
-  }),
-) {}
+class CategoryDto extends Dto({
+  name: z.string(),
+  children: z.array(lazyDto<CategoryDto>(() => CategoryDto)),
+}) {}
 // → children items become `$ref: '#/components/schemas/CategoryDto'`
 // → at the type level, `instance.children[0].name` is `string`, not `unknown`.
 ```
 
 `lazyDto<T>(thunk)` is a thin wrapper over `z.lazy` with two type-level tweaks: the explicit generic carries the _instance type_ `T`, and the thunk argument is typed `() => any` so TS skips body return-type inference (the source of the circular-class error). Plain `z.lazy(...)` works at runtime too, but you'd need a separate `type Category = {...}` + `(): z.ZodType<Category>` annotation to keep the inferred field types non-`unknown`.
 
-If the recursive position resolves to an anonymous `ZodObject` (no DTO wrap), the walker emits an empty `{}` placeholder there — it won't crash, but Swagger UI will show `any` instead of the recursive structure. Wrap it in `ZodDto` if you want the cycle visible in your docs.
+If the recursive position resolves to an anonymous `ZodObject` (no DTO wrap), the walker emits an empty `{}` placeholder there — it won't crash, but Swagger UI will show `any` instead of the recursive structure. That value is already a schema, so the wrap is `ZodDto`, not `Dto`:
+
+```ts
+import { ZodDto } from '@voznov/zod-dto';
+
+const nodeSchema = z.object({ name: z.string(), children: z.array(z.lazy(() => nodeSchema)) });
+class NodeDto extends ZodDto(nodeSchema) {}
+```
 
 ## Custom error response
 
@@ -182,10 +214,10 @@ app.useGlobalPipes(
 
 ## Response validation — `@ZodSerialize` / `@ZodResponse`
 
-Method decorators that parse the return value of a controller (or any class) method through a Zod schema. If the method returns something that doesn't match the schema, a `ZodDtoSerializationError` is thrown — caught at runtime _before_ the value reaches the client, so server-side bugs are surfaced as 500s instead of leaking malformed payloads or extra fields.
+Method decorators that parse the return value of a controller (or any class) method through a Zod schema, so a bad payload does not reach the client.
 
-- **`@ZodSerialize`** — runtime parsing only. Use on services, repositories, internal methods.
-- **`@ZodResponse`** — `@ZodSerialize` + auto-emit `@ApiResponse` Swagger metadata (and register inner DTOs via `@ApiExtraModels`). Use on controller routes.
+- **`@ZodSerialize`** — runtime parsing only. A mismatch throws `ZodDtoSerializationError`. Use on services, repositories, internal methods.
+- **`@ZodResponse`** — controller routes. Emits `@ApiResponse` and registers inner DTOs via `@ApiExtraModels`. A return that matches no spec is logged and written as 500; a throws-spec mismatch still throws `ZodDtoSerializationError`.
 
 `ZodDtoSerializationError extends ZodDtoValidationError` — wire up one exception filter to split client errors (400) from server bugs (500):
 
@@ -288,7 +320,7 @@ class NotesService {
 
 ### Options
 
-Both decorators accept the full `ToDtoOptions` bag (`preprocessors`, `observers`, `errorClass` — same semantics as [`toDto.with`](https://www.npmjs.com/package/@voznov/zod-dto), but applied to the method's _return_ value instead of an input). `@ZodSerialize` takes them as its second argument; `@ZodResponse` takes them **inside the `ResponseSpec`** (per-status). The default `errorClass` is `ZodDtoSerializationError` (vs `ZodDtoValidationError` for `toDto`), so an exception filter can split client errors from server bugs (see below).
+Both decorators accept the full `ToDtoOptions` bag (`preprocessors`, `observers`, `errorClass` — same semantics as [`toDto.with`](https://www.npmjs.com/package/@voznov/zod-dto), but applied to the method's _return_ value instead of an input). `@ZodSerialize` takes them as its second argument; `@ZodResponse` takes them **inside the `ResponseSpec`** (per-status). The default `errorClass` is `ZodDtoSerializationError` (vs `ZodDtoValidationError` for `toDto`). An exception filter sees it from `@ZodSerialize` and from throws-spec drift. `@ZodResponse` catches a bad return, logs it, and writes 500.
 
 `@ZodResponse` takes two arguments:
 
@@ -331,21 +363,23 @@ Key properties:
 
 ### Behind the scenes
 
-`@ZodResponse` doesn't wrap the method; it auto-registers a per-method `ZodResponseInterceptor` via `UseInterceptors`. After a successful return-side parse the interceptor writes the response directly via the platform's native chain (Express `res.status(s).json(b)` or Fastify `reply.code(s).send(b)`, picked by feature detection), then emits `EMPTY` so NestJS's default `applicationRef.reply()` doesn't run a second `res.status(verbDefault)` over the dispatched status. Direct-write is the only reliable way to dispatch a non-default status on a per-spec basis: NestJS's `httpStatusCode` is resolved once at bootstrap from `@HttpCode` metadata or the verb default and re-applied to the response on every request, so a runtime `res.status(...)` from inside `map()` would be clobbered.
+`@ZodResponse` doesn't wrap the method; it auto-registers a per-method `ZodResponseInterceptor` via `UseInterceptors`. On the way in the interceptor replaces this response's `json` / `send`. On the way out it passes the return value through. Nest's `reply()` still sets the verb-default status and then calls `json` for objects, or `send(String(body))` for primitives on Express. `"true"`, `"false"`, and number strings are parsed as that primitive and written with `json`. `null` and any other `send` value are parsed as `undefined`, which fails the spec and is written as `500`. A body that matches is parsed, the spec reference is dropped, and the spec status is set, so the default does not stick. A failed parse is logged and written as `500` with `{ statusCode: 500, message: 'Internal Server Error' }`. If the response has neither Express nor Fastify write methods, `intercept` logs and throws `500` before the handler runs.
+
+In 0.6.2 `@ZodResponse` wrote the body itself and completed empty, so a later interceptor never saw the return value, and a return that matched no spec threw `ZodDtoSerializationError` into the exception filter. In 0.7.0 the value passes through, the parse runs in `json` / `send`, and that failure is logged and written as 500. Throws-spec drift still throws.
 
 ### Composition with other interceptors
 
-`@ZodResponse` is a **terminal response contract** — what it declared in `@ApiResponse` (status + body schema) must match what actually goes out, otherwise the Swagger doc lies to clients. So the interceptor owns the write end-to-end and, by design, doesn't cooperate with interceptors that would alter the body or status after it.
+The schema is checked against the body Nest is about to write, after every interceptor. A later `map` may change the value; a body that matches no spec is logged and sent as `500`. Swagger still describes the specs, so an envelope belongs in the schema (`z.object({ data: Dto, meta: MetaSchema })`).
 
 What composes and what doesn't:
 
-| Interceptor pattern                                 | Works? | Why                                                                                                                                      |
-| --------------------------------------------------- | ------ | ---------------------------------------------------------------------------------------------------------------------------------------- |
-| Latency / metrics via `finalize`                    | ✅     | `EMPTY` completes cleanly through `.pipe(...)`, `finalize` fires on completion.                                                          |
-| `tap({ complete })` / `tap({ error })` observers    | ✅     | Same — completion / error propagate; only `next` is suppressed.                                                                          |
-| Body-reading loggers (`tap(body => log(body))`)     | ❌     | `next` never fires; the body has already been written by `@ZodResponse`.                                                                 |
-| Body-transforming wrappers (envelope, msgpack, ...) | ❌     | If inner: their transform never runs (`EMPTY`). If outer: they wrap the value before `@ZodResponse` parses → `ZodDtoSerializationError`. |
-| Header / status mutators outside `@ZodResponse`     | ❌     | The status `@ZodResponse` dispatched is the contract; later mutators would desync it from the Swagger declaration.                       |
+| Interceptor pattern                                 | Works? | Why                                                                                                                                                          |
+| --------------------------------------------------- | ------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Latency / metrics via `finalize`                    | ✅     | The handler observable completes, and `finalize` runs on completion.                                                                                         |
+| `tap({ complete })` / `tap({ error })` observers    | ✅     | Completion and errors propagate. `error` here is a handler or throws-spec failure. A bad response body is a `500` written later, after `complete`.             |
+| Body-reading loggers (`tap(body => log(body))`)     | ✅     | `next` is the handler's return value, before the response parse. The parsed value is what `observers` on the spec receive.                                  |
+| Body-transforming wrappers (envelope, msgpack, ...) | ✅     | The final body is what gets parsed. It has to match a declared spec, which is also what Swagger documents.                                                  |
+| Status set from an interceptor                      | ❌     | Nest applies the verb default in `reply()`, then the write hook applies the spec status. The spec wins.                                                     |
 
 Concrete observability — drop in as a class- or global-level interceptor; works on every route, with or without `@ZodResponse`:
 
@@ -363,8 +397,7 @@ export class LatencyInterceptor implements NestInterceptor {
 
     return next.handle().pipe(
       tap({
-        // `complete` fires on the inner Observable's completion. `@ZodResponse` emits `EMPTY` after writing
-        // the response, which completes immediately — so this callback runs for every `@ZodResponse` route.
+        // `complete` fires when the handler observable finishes, before Nest writes the body.
         complete: () =>
           this.logger.log(`${req.method} ${req.url} → ${Number(process.hrtime.bigint() - start) / 1e6} ms`),
       }),
@@ -373,13 +406,13 @@ export class LatencyInterceptor implements NestInterceptor {
 }
 ```
 
-If you need to _read_ the response body downstream (audit logging, response tracing), `@ZodResponse` doesn't expose the parsed value to outer interceptors — use `observers: [...]` on the spec (`@ZodResponse({ schema: Dto, observers: [(parsed) => audit.log(parsed)] })`) or hook on `res.on('finish')` / `reply.then(...)` at the platform layer.
+`tap` sees the handler's return value. The parsed instance — after `toDto`, before `JSON.stringify` — is what `observers` on the spec receive (`@ZodResponse({ schema: Dto, observers: [(parsed) => audit.log(parsed)] })`). The bytes on the wire are `res.on('finish')` / `reply.then(...)`.
 
-If you need to _transform_ the body (envelope, msgpack), the contract you declared in `@ApiResponse` would no longer match the wire shape — bake the envelope into the schema instead (`z.object({ data: Dto, meta: MetaSchema })`), then `@ZodResponse` documents and validates the _actual_ outgoing shape. That's the only way to keep the Swagger doc honest.
+A `map` that reshapes the body has to produce something a declared spec accepts. Put that shape in the schema (`z.object({ data: Dto, meta: MetaSchema })`); Swagger is generated from the same specs.
 
 ### Async refines on the response schema
 
-When the method returns a Promise, the decorator awaits it and parses through `safeParseAsync` — that's the only signal it uses. So if your schema has async validation (`z.string().refine(async ...)`, async transforms — typical when the same schema is reused for request validation), make the method `async` and you'll get the async parse path; failures still throw `ZodDtoSerializationError` and flow through your exception filter, not raw Zod async errors.
+When the method returns a Promise, the decorator awaits it and parses through `safeParseAsync` — that's the only signal it uses. So if your schema has async validation (`z.string().refine(async ...)`, async transforms — typical when the same schema is reused for request validation), make the method `async` and you'll get the async parse path. `@ZodSerialize` still throws `ZodDtoSerializationError` into the exception filter. `@ZodResponse` logs the failure and writes 500.
 
 ```ts
 class Repo {
@@ -396,10 +429,10 @@ class Repo {
 | `ZodValidationPipe`                 | `PipeTransform` for `@Body()` / `@Param()` / `@Query()`. Accepts `{ createError?: (issues: string[]) => Error }`.                                                                                                                                                                  |
 | `ZodValidationPipeOptions`          | Options type for `ZodValidationPipe`.                                                                                                                                                                                                                                              |
 | `ZodSerialize(schema?, options?)`   | Method decorator: runtime-parse the return value through `schema` (or via `design:returntype` if omitted). Throws `ZodDtoSerializationError` on mismatch.                                                                                                                          |
-| `ZodResponse(response, operation?)` | Auto-registers `ZodResponseInterceptor` for runtime validation + writes `res.status(...).json(...)` directly, emits `@ApiResponse` (and `@ApiExtraModels` for inner DTOs). First arg: schema / `ResponseSpec` / `ResponseSpec[]` / `undefined`. Second arg: `ApiOperationOptions`. |
+| `ZodResponse(response, operation?)` | Auto-registers `ZodResponseInterceptor`, emits `@ApiResponse` (and `@ApiExtraModels` for inner DTOs). The interceptor passes the return value on and parses it when Nest calls `res.json` / `reply.send`, then sets the spec status. First arg: schema / `ResponseSpec` / `ResponseSpec[]` / `undefined`. Second arg: `ApiOperationOptions`. |
 | `ResponseSpec<S, T>`                | `{ schema?: S; throws?: T; status?: number; description?: string } & ToDtoOptions` — entry shape for `@ZodResponse`'s first argument. `schema` validates returns, `throws` validates `HttpException.getResponse()` at matching status.                                             |
-| `ZodResponseInterceptor`            | Per-method `NestInterceptor` auto-registered by `@ZodResponse`. Exposed for manual `app.useGlobalInterceptors(...)` use if needed.                                                                                                                                                 |
-| `ZodDtoSerializationError`          | Subclass of `ZodDtoValidationError` thrown when a method's return value or a throws-spec's `HttpException` body fails validation.                                                                                                                                                  |
+| `ZodResponseInterceptor`            | Per-method `NestInterceptor` auto-registered by `@ZodResponse`. Arms `res.json` / `reply.send` for the specs of that method.                                                                                                                                                       |
+| `ZodDtoSerializationError`          | Subclass of `ZodDtoValidationError`. Thrown by `@ZodSerialize` and by a throws-spec mismatch. `@ZodResponse` catches a bad return and writes 500.                                                                                                                                |
 | `applySwaggerDecorators(schema)`    | Low-level: apply `@ApiProperty` metadata to a schema. Auto-invoked via `registerOnCreate`; export is for manual/edge-case use.                                                                                                                                                     |
 
 ## License

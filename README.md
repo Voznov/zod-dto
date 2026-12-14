@@ -41,13 +41,11 @@ class UsersController {
 After:
 
 ```ts
-class UserDto extends ZodDto(
-  z.object({
-    id: z.uuid(),
-    email: z.email(),
-    name: z.string().min(2).default('Anonymous').describe('Display name'),
-  }),
-) {}
+class UserDto extends Dto({
+  id: z.uuid(),
+  email: z.email(),
+  name: z.string().min(2).default('Anonymous').describe('Display name'),
+}) {}
 class CreateUserDto extends UserDto.omit({ id: true }) {}
 
 @Controller('users')
@@ -63,11 +61,13 @@ class UsersController {
 }
 ```
 
+`StrictDto({ ... })` is the same call on `z.strictObject` — an unknown key is an error. `ZodDto(schema)` is for a schema you already have: object-level `.refine` / `.superRefine`, `.partial()`, `z.looseObject`. The contact example below is one of those.
+
 The schema is the source of truth for type, validation, _and_ docs. `tsc` enforces the return type matches the schema; the OpenAPI spec is generated from the same Zod tree; `JSON.stringify` calls `out` if you set one (e.g. to strip `password`). Three orthogonal libraries (`class-validator` + `class-transformer` + `@nestjs/swagger`) collapse into one Zod expression — every change happens in one place, and `.default()` covers the runtime value *and* the spec at once.
 
 ## Beyond the basics
 
-**Round-trip with `toDto` + `out` hook.** Outside controllers (webhooks, CLI, queue handlers) you still need parse-validate-reify in, and sensitive-field stripping on the way out. `class-validator` + `class-transformer` need both libraries plus a `ClassSerializerInterceptor` (or remembered `instanceToPlain()` calls). One `toDto(Dto, raw)` replaces the parse step; `out` becomes `toJSON` on the instance so plain `JSON.stringify` does the right thing everywhere (including nested DTOs). For repeated boundary work, `toDto.with({ preprocessors: [snakeToCamel], errorClass: DbValidationError })` preloads boundary-specific options once.
+**Round-trip with `toDto` + `out` hook.** Outside controllers (webhooks, CLI, queue handlers) you still need parse-validate-reify in, and sensitive-field stripping on the way out. `class-validator` + `class-transformer` need both libraries plus a `ClassSerializerInterceptor` (or remembered `instanceToPlain()` calls). One `toDto(UserDto, raw)` replaces the parse step; `out` becomes `toJSON` on the instance so plain `JSON.stringify` does the right thing everywhere (including nested DTOs). For repeated boundary work, `toDto.with({ preprocessors: [snakeToCamel], errorClass: DbValidationError })` preloads boundary-specific options once.
 
 Before:
 
@@ -93,10 +93,10 @@ async function processWebhook(payload: unknown): Promise<string> {
 After:
 
 ```ts
-import { toDto, ZodDto } from '@voznov/zod-dto';
+import { Dto, toDto } from '@voznov/zod-dto';
 
-class UserDto extends ZodDto(
-  z.object({ id: z.uuid(), email: z.email(), password: z.string() }),
+class UserDto extends Dto(
+  { id: z.uuid(), email: z.email(), password: z.string() },
   { out: ({ password, ...rest }) => rest },
 ) {}
 
@@ -164,6 +164,7 @@ class ContactDto {
 After:
 
 ```ts
+// Object-level `.refine` returns a schema, so this stays `ZodDto` — `Dto` only accepts a shape.
 class ContactDto extends ZodDto(
   z
     .object({
@@ -178,7 +179,7 @@ class ContactDto extends ZodDto(
 
 | Package                                               | Description                                                                                          |
 | ----------------------------------------------------- | ---------------------------------------------------------------------------------------------------- |
-| [`@voznov/zod-dto`](packages/core/README.md)          | Framework-agnostic core — `ZodDto`, `toDto`, `lazyDto`, `registerOnCreate`.                          |
+| [`@voznov/zod-dto`](packages/core/README.md)          | Framework-agnostic core — `ZodDto`, `Dto`, `StrictDto`, `toDto`, `lazyDto`, `registerOnCreate`.      |
 | [`@voznov/zod-dto-nestjs`](packages/nestjs/README.md) | NestJS adapter — `ZodValidationPipe`, `@ZodSerialize`, `@ZodResponse`, automatic Swagger generation. |
 
 ## Example
@@ -187,7 +188,7 @@ A working NestJS server with CRUD + every edge case (async refines, discriminate
 
 ## Why this over alternatives
 
-- **One schema, three roles.** A `class extends ZodDto(z.object(...))` is the DTO type, the runtime validator, *and* the OpenAPI source. With `class-validator` + `class-transformer` + `@nestjs/swagger` you maintain three decorator stacks in three notations that drift apart at every change.
+- **One schema, three roles.** A `class extends Dto({ ... })` is the DTO type, the runtime validator, *and* the OpenAPI source. With `class-validator` + `class-transformer` + `@nestjs/swagger` you maintain three decorator stacks in three notations that drift apart at every change.
 - **Composition on the DTO class, not on the schema.** `BaseDto.omit({ password: true })`, `.pick({...})`, `.extend({...})` return DTO classes directly — no `createZodDto(schema.omit(...))` ceremony like in `nestjs-zod`, no `OmitType`-mixin chains like in plain `@nestjs/swagger`.
 - **Real compile-time return-type check.** `@ZodResponse(NoteDto)` constrains the method's return type via TypeScript overloads — `Promise<NoteDto[]>` mismatches surface as `tsc` errors, not 500s in production. `nestjs-zod`'s TS-trick equivalent is brittle around `Promise` / arrays / unions.
 - **Multi-response in one decorator.** `@ZodResponse([{ schema: NoteDto, status: 200 }, { throws: NotFoundError, status: 404 }])` emits both `@ApiResponse` entries, dispatches `res.status(...)` on the matched return, and validates `HttpException` bodies against the throws-spec at the matching status — neither `nestjs-zod` nor `@anatine/zod-nestjs` expose this.
